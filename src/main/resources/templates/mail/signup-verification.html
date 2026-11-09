@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="ko" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Covia 회원가입 이메일 인증</title>
+</head>
+<body style="margin: 0; padding: 0; background-color: #f4f6fa; color: #182230; font-family: -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', Arial, sans-serif;">
+<div style="display: none; max-height: 0; overflow: hidden; opacity: 0; mso-hide: all;">
+    Covia 회원가입을 위해 이메일 인증을 완료해주세요.
+</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f6fa">
+    <tr>
+        <td align="center" style="padding: 40px 16px;">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+                   style="max-width: 560px;">
+                <tr>
+                    <td style="padding: 0 8px 24px;">
+                        <span style="color: #315de8; font-size: 28px; font-weight: 800; letter-spacing: -1px;">covia</span>
+                    </td>
+                </tr>
+                <tr>
+                    <td bgcolor="#ffffff" style="padding: 36px 24px; border: 1px solid #e3e8f0; border-radius: 16px;">
+                        <p style="margin: 0 0 12px; color: #315de8; font-size: 13px; font-weight: 700;">회원가입 · 이메일 인증</p>
+                        <h1 style="margin: 0 0 16px; font-size: 25px; line-height: 1.45; letter-spacing: -0.7px;">
+                            이메일을 인증해주세요
+                        </h1>
+                        <p style="margin: 0 0 28px; color: #526174; font-size: 15px; line-height: 1.8;">
+                            Covia에 오신 것을 환영합니다.<br>
+                            회원가입 화면에 아래 인증코드 6자리를 입력해주세요.
+                        </p>
+                        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                            <tr>
+                                <td align="center" bgcolor="#f0f4ff"
+                                    style="padding: 24px 12px; border: 1px solid #dce5ff; border-radius: 10px;">
+                                    <p style="margin: 0 0 10px; color: #526174; font-size: 12px;">이메일 인증코드</p>
+                                    <p th:text="${verificationCode}"
+                                       style="margin: 0; padding-left: 6px; color: #244bc1; font-family: Consolas, 'Courier New', monospace; font-size: 36px; font-weight: 700; line-height: 1.4; letter-spacing: 6px;">123456</p>
+                                </td>
+                            </tr>
+                        </table>
+                        <p style="margin: 20px 0 0; color: #526174; font-size: 14px; line-height: 1.8;">
+                            인증코드는 발급 후 <strong th:text="${expiresInMinutes}" style="color: #182230;">5</strong>분 동안 유효합니다.<br>
+                            시간이 지났다면 회원가입 화면에서 다시 요청해주세요.
+                        </p>
+                        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                            <tr>
+                                <td style="padding-top: 28px;">
+                                    <div style="border-top: 1px solid #e8edf3; font-size: 0; line-height: 0;">&nbsp;</div>
+                                </td>
+                            </tr>
+                        </table>
+                        <p style="margin: 20px 0 0; color: #748095; font-size: 12px; line-height: 1.8;">
+                            인증코드는 다른 사람에게 알려주지 마세요.<br>
+                            본인이 요청한 메일이 아니라면 이 메일을 무시하셔도 됩니다.
+                        </p>
+                    </td>
+                </tr>
+                <tr>
+                    <td align="center" style="padding: 24px 16px 0; color: #8993a3; font-size: 12px; line-height: 1.8;">
+                        함께 배우고 성장하는 공간, Covia<br>
+                        이 메일은 발신 전용입니다.
+                    </td>
+                </tr>
+            </table>
+        </td>
+    </tr>
+</table>
+</body>
+</html>

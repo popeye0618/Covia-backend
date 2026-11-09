@@ -11,17 +11,17 @@ spring:
     password: ${DB_PASSWORD}
 
     hikari:
-      maximum-pool-size: ${DB_POOL_MAX_SIZE:10}
-      minimum-idle: ${DB_POOL_MIN_IDLE:2}
+      maximum-pool-size: ${DB_POOL_MAX_SIZE}
+      minimum-idle: ${DB_POOL_MIN_IDLE}
       # 밀리초 단위
-      connection-timeout: ${DB_POOL_CONNECTION_TIMEOUT_MS:30000}
+      connection-timeout: ${DB_POOL_CONNECTION_TIMEOUT_MS}
 
   jpa:
     open-in-view: false
     show-sql: false
 
     hibernate:
-      ddl-auto: ${JPA_DDL_AUTO:validate}
+      ddl-auto: ${JPA_DDL_AUTO}
 
     properties:
       hibernate:
@@ -40,26 +40,44 @@ spring:
     clean-disabled: true
 
   lifecycle:
-    timeout-per-shutdown-phase: ${SHUTDOWN_TIMEOUT:20s}
+    timeout-per-shutdown-phase: ${SHUTDOWN_TIMEOUT}
+
+  mail:
+    host: smtp.gmail.com
+    port: 587
+    username: ${MAIL_USERNAME}
+    password: ${MAIL_PASSWORD}
+    properties:
+      '[mail.smtp.auth]': true
+      '[mail.smtp.starttls.enable]': true
+      '[mail.smtp.starttls.required]': true
+      '[mail.smtp.ssl.checkserveridentity]': true
+      '[mail.smtp.connectiontimeout]': 5000
+      '[mail.smtp.timeout]': 5000
+      '[mail.smtp.writetimeout]': 5000
 
 server:
-  port: ${SERVER_PORT:8080}
+  port: ${SERVER_PORT}
   shutdown: graceful
 
 management:
   endpoints:
     web:
       exposure:
-        include: ${ACTUATOR_EXPOSURE:health,info}
+        include: ${ACTUATOR_EXPOSURE}
 
   endpoint:
     health:
-      show-details: ${HEALTH_SHOW_DETAILS:never}
+      show-details: ${HEALTH_SHOW_DETAILS}
       probes:
         enabled: true
 
+app:
+  mail:
+    from: ${MAIL_FROM}
+
 logging:
   level:
-    root: ${LOG_LEVEL_ROOT:INFO}
-    com.covia: ${LOG_LEVEL_APP:INFO}
-    org.hibernate.SQL: ${LOG_LEVEL_SQL:OFF}
+    root: ${LOG_LEVEL_ROOT}
+    com.covia: ${LOG_LEVEL_APP}
+    org.hibernate.SQL: ${LOG_LEVEL_SQL}
