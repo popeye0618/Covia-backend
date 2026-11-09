@@ -1,5 +1,6 @@
 package com.covia.api.user.entity;
 
+import com.covia.api.user.enums.UserRole;
 import com.covia.api.user.enums.UserStatus;
 import jakarta.persistence.*;
 import lombok.AccessLevel;
@@ -27,6 +28,10 @@ public class User {
     @Enumerated(value = EnumType.STRING)
     private UserStatus status;
 
+    @Enumerated(EnumType.STRING)
+    @Column(name = "role", nullable = false, length = 20)
+    private UserRole role;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
 
@@ -43,6 +48,7 @@ public class User {
     private User(String displayName) {
         this.displayName = displayName;
         this.status = UserStatus.ACTIVE;
+        this.role = UserRole.USER;
     }
 
     public void addAuthIdentity(AuthIdentity identity) {
