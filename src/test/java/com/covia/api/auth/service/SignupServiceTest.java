@@ -3,7 +3,6 @@ package com.covia.api.auth.service;
 import com.covia.api.auth.dto.SignupIn;
 import com.covia.api.auth.error.AuthErrorCode;
 import com.covia.api.global.error.BizException;
-import com.covia.api.user.api.UserRegistration;
 import com.covia.api.user.error.UserErrorCode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -17,6 +16,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 
 import java.util.stream.Stream;
 
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -33,7 +33,7 @@ class SignupServiceTest {
     private static final String PASSWORD_HASH = "{bcrypt}stored-password-hash";
 
     @Mock
-    private UserRegistration userRegistration;
+    private SignupPersistenceService signupPersistenceService;
 
     @Mock
     private PasswordEncoder passwordEncoder;
@@ -50,10 +50,10 @@ class SignupServiceTest {
 
         service.signup(SESSION, INPUT);
 
-        var order = inOrder(verificationService, passwordEncoder, userRegistration);
+        var order = inOrder(verificationService, passwordEncoder, signupPersistenceService);
         order.verify(verificationService).requireVerified(SESSION, INPUT.email());
         order.verify(passwordEncoder).encode(INPUT.password());
-        order.verify(userRegistration).registerEmail(INPUT.email(), PASSWORD_HASH, INPUT.displayName());
+        order.verify(signupPersistenceService).register(INPUT.email(), PASSWORD_HASH, INPUT.displayName());
         order.verify(verificationService).clearVerified(SESSION, INPUT.email());
         order.verifyNoMoreInteractions();
     }
@@ -65,7 +65,7 @@ class SignupServiceTest {
 
         assertThatThrownBy(() -> service.signup(SESSION, INPUT)).isSameAs(failure);
 
-        verifyNoInteractions(passwordEncoder, userRegistration);
+        verifyNoInteractions(passwordEncoder, signupPersistenceService);
         verify(verificationService, never()).clearVerified(SESSION, INPUT.email());
     }
 
@@ -76,7 +76,7 @@ class SignupServiceTest {
 
         assertThatThrownBy(() -> service.signup(SESSION, INPUT)).isSameAs(failure);
 
-        verifyNoInteractions(userRegistration);
+        verifyNoInteractions(signupPersistenceService);
         verify(verificationService, never()).clearVerified(SESSION, INPUT.email());
     }
 
@@ -84,12 +84,30 @@ class SignupServiceTest {
     @MethodSource("registrationFailures")
     void registrationFailurePreservesVerificationForRetry(RuntimeException failure) {
         when(passwordEncoder.encode(INPUT.password())).thenReturn(PASSWORD_HASH);
-        when(userRegistration.registerEmail(INPUT.email(), PASSWORD_HASH, INPUT.displayName()))
+        when(signupPersistenceService.register(INPUT.email(), PASSWORD_HASH, INPUT.displayName()))
                 .thenThrow(failure);
 
         assertThatThrownBy(() -> service.signup(SESSION, INPUT)).isSameAs(failure);
 
         verify(verificationService, never()).clearVerified(SESSION, INPUT.email());
+    }
+
+    @Test
+    void verificationCleanupFailureDoesNotFailCommittedSignup() {
+        when(passwordEncoder.encode(INPUT.password())).thenReturn(PASSWORD_HASH);
+        when(signupPersistenceService.register(INPUT.email(), PASSWORD_HASH, INPUT.displayName()))
+                .thenReturn(1L);
+        doThrow(new DataAccessResourceFailureException("Redis unavailable"))
+                .when(verificationService).clearVerified(SESSION, INPUT.email());
+
+        assertThatCode(() -> service.signup(SESSION, INPUT)).doesNotThrowAnyException();
+
+        var order = inOrder(signupPersistenceService, verificationService);
+        order.verify(verificationService).requireVerified(SESSION, INPUT.email());
+        order.verify(signupPersistenceService)
+                .register(INPUT.email(), PASSWORD_HASH, INPUT.displayName());
+        order.verify(verificationService).clearVerified(SESSION, INPUT.email());
+        order.verifyNoMoreInteractions();
     }
 
     private static Stream<RuntimeException> registrationFailures() {
