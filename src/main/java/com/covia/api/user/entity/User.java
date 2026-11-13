@@ -11,6 +11,7 @@ import lombok.NoArgsConstructor;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 @Getter
 @Entity
@@ -69,5 +70,20 @@ public class User {
     @PreUpdate
     private void onUpdate() {
         this.updatedAt = LocalDateTime.now();
+    }
+
+    public void withdraw(LocalDateTime withdrawnAt) {
+        Objects.requireNonNull(withdrawnAt, "withdrawnAt");
+
+        if (this.status == UserStatus.WITHDRAWN) {
+            return;
+        }
+
+        for (AuthIdentity identity : authIdentityList) {
+            identity.revokeForWithdrawal(withdrawnAt);
+        }
+
+        this.status = UserStatus.WITHDRAWN;
+        this.withdrawnAt = withdrawnAt;
     }
 }

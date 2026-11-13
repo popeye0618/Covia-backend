@@ -10,6 +10,8 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 
 import java.time.LocalDateTime;
+import java.util.Objects;
+import java.util.UUID;
 
 @Getter
 @Entity
@@ -88,5 +90,17 @@ public class AuthIdentity {
     @PreUpdate
     private void onUpdate() {
         this.updatedAt = LocalDateTime.now();
+    }
+
+    public void revokeForWithdrawal(LocalDateTime withdrawnAt) {
+        Objects.requireNonNull(withdrawnAt, "withdrawnAt");
+
+        this.status = AuthIdentityStatus.REVOKED;
+        this.providerSubject = "withdrawn:" + UUID.randomUUID();
+        this.passwordHash = null;
+
+        if (this.revokedAt == null) {
+            this.revokedAt = withdrawnAt;
+        }
     }
 }

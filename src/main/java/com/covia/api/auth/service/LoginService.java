@@ -10,10 +10,7 @@ import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.authentication.DisabledException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
-import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.web.authentication.session.SessionAuthenticationStrategy;
-import org.springframework.security.web.context.SecurityContextRepository;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -21,26 +18,27 @@ import org.springframework.stereotype.Service;
 public class LoginService {
 
     private final AuthenticationManager authenticationManager;
-    private final SessionAuthenticationStrategy sessionAuthenticationStrategy;
-    private final SecurityContextRepository securityContextRepository;
+    private final LoginSessionIssuer sessionIssuer;
 
     public void login(String email, String password, HttpServletRequest request, HttpServletResponse response) {
         Authentication authentication = authenticate(email, password);
 
-        // 기존 세션 ID 변경 + 기존 CSRF 토큰 정리
-        sessionAuthenticationStrategy.onAuthentication(
-                authentication, request, response
-        );
-
-        // 인증정보를 담을 컨텍스트 생성
-        SecurityContext context = SecurityContextHolder.createEmptyContext();
-        context.setAuthentication(authentication);
-
-        // 현재 요청에서 인증정보 사용
-        SecurityContextHolder.setContext(context);
-
-        // 인증정보를 세션에 저장
-        securityContextRepository.saveContext(context, request, response);
+        try {
+            // 비밀번호 검증은 잠금 밖에서, 세션 발급만 회원 행 잠금 안에서 처리한다.
+            sessionIssuer.issue(authentication, request, response);
+        } catch (RuntimeException failure) {
+            // Redis에 일부 속성만 기록됐거나 DB 커밋에 실패하면 로그인 세션을 폐기한다.
+            SecurityContextHolder.clearContext();
+            try {
+                var session = request.getSession(false);
+                if (session != null) {
+                    session.invalidate();
+                }
+            } catch (RuntimeException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
     }
 
     private Authentication authenticate(String email, String password) {

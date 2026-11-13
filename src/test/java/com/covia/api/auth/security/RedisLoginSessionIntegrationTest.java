@@ -27,7 +27,7 @@ import org.springframework.http.MediaType;
 import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
-import org.springframework.session.data.redis.RedisSessionRepository;
+import org.springframework.session.data.redis.RedisIndexedSessionRepository;
 import org.springframework.session.Session;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -121,7 +121,7 @@ class RedisLoginSessionIntegrationTest {
             Cookie authenticated = login(mvc, before);
 
             assertThat(authenticated.getValue()).isNotEqualTo(before.cookie().getValue());
-            var repository = context.getBean(RedisSessionRepository.class);
+            var repository = context.getBean(RedisIndexedSessionRepository.class);
             assertThat(repository.findById(sessionId(before.cookie()))).isNull();
             Session saved = repository.findById(sessionId(authenticated));
             assertThat(saved).isNotNull();
@@ -147,7 +147,7 @@ class RedisLoginSessionIntegrationTest {
             stubAccount(context);
             Cookie authenticated = login(mvc, csrf(mvc, null));
             var redis = redis(context);
-            String key = sessionKey(redis, authenticated);
+            String key = sessionKey(redis, authenticated).replace(":sessions:", ":sessions:expires:");
             assertSixHourTtl(redis, key);
             assertThat(redis.expire(key, Duration.ofMinutes(1))).isTrue();
 
@@ -189,7 +189,7 @@ class RedisLoginSessionIntegrationTest {
                     .andExpect(jsonPath("$.code").value("COM_SUC-001"))
                     .andExpect(cookie().maxAge("SESSION", 0));
 
-            assertThat(context.getBean(RedisSessionRepository.class).findById(sessionId(authenticated))).isNull();
+            assertThat(context.getBean(RedisIndexedSessionRepository.class).findById(sessionId(authenticated))).isNull();
             mvc.perform(get("/api/auth/session").cookie(authenticated)).andExpect(status().isUnauthorized());
         });
     }

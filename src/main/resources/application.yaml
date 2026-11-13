@@ -42,6 +42,9 @@ spring:
     timeout: 6h
     data:
       redis:
+        repository-type: indexed
+        # 회원 잠금 해제 전에 세션과 회원별 인덱스를 Redis에 반영한다.
+        flush-mode: immediate
         namespace: covia:session:${SPRING_PROFILES_ACTIVE}
 
 

@@ -30,7 +30,8 @@ public class WorkspaceService {
                             workspace.getId(),
                             workspace.getName(),
                             workspace.getWorkspaceType(),
-                            workspace.getOwnerUserId().equals(userId)
+                            workspace.getOwnerUserId().equals(userId),
+                            workspace.isClosed()
                     );
                 })
                 .toList();

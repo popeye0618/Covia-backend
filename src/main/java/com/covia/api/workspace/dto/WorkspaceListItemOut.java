@@ -6,6 +6,7 @@ public record WorkspaceListItemOut(
         Long id,
         String name,
         WorkspaceType workspaceType,
-        boolean isOwner
+        boolean isOwner,
+        boolean closed
 ) {
 }

@@ -34,6 +34,10 @@ public class LoginUserDetails implements UserDetails, CredentialsContainer {
         );
     }
 
+    public static String sessionIndex(Long userId) {
+        return "user:" + userId;
+    }
+
     public Long getUserId() {
         return userId;
     }

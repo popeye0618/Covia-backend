@@ -49,6 +49,12 @@ public class Workspace {
     @Column(name = "deleted_at")
     private LocalDateTime deletedAt;
 
+    @Column(name = "closed_at")
+    private LocalDateTime closedAt;
+
+    @Column(name = "retention_expires_at")
+    private LocalDateTime retentionExpiresAt;
+
     private Workspace(
             Long ownerUserId,
             Long personalOwnerUserId,
@@ -95,6 +101,45 @@ public class Workspace {
         }
 
         return normalized;
+    }
+
+    public boolean isClosed() {
+        return closedAt != null;
+    }
+
+    public void close(Long actingUserId, LocalDateTime closedAt) {
+        requireOwner(actingUserId);
+        requireOpen();
+
+        this.closedAt = Objects.requireNonNull(closedAt, "closedAt");
+        this.retentionExpiresAt = closedAt.plusYears(2);
+    }
+
+    public void transferOwnership(Long actingUserId, Long newOwnerUserId) {
+        requireOwner(actingUserId);
+        requireOpen();
+
+        if (workspaceType != WorkspaceType.ORGANIZATION) {
+            throw new BizException(WorkspaceErrorCode.PERSONAL_WORKSPACE_TRANSFER_NOT_ALLOWED);
+        }
+
+        if (newOwnerUserId == null || ownerUserId.equals(newOwnerUserId)) {
+            throw new BizException(WorkspaceErrorCode.INVALID_TRANSFER_TARGET);
+        }
+
+        this.ownerUserId = newOwnerUserId;
+    }
+
+    public void requireOpen() {
+        if (deletedAt != null || isClosed()) {
+            throw new BizException(WorkspaceErrorCode.WORKSPACE_NOT_OPEN);
+        }
+    }
+
+    private void requireOwner(Long actingUserId) {
+        if (!ownerUserId.equals(actingUserId)) {
+            throw new BizException(WorkspaceErrorCode.WORKSPACE_OWNER_REQUIRED);
+        }
     }
 
     @PrePersist

@@ -12,7 +12,7 @@
 Java 25에서 서비스·API·메일 테스트만 실행:
 
 ```sh
-./gradlew test --tests 'com.covia.api.auth.*' --tests 'com.covia.api.user.*' --tests 'com.covia.api.global.mail.*'
+./gradlew test --tests 'com.covia.api.auth.controller.*' --tests 'com.covia.api.auth.service.*' --tests 'com.covia.api.auth.security.*' --tests 'com.covia.api.auth.repository.*' --tests 'com.covia.api.user.*' --tests 'com.covia.api.global.mail.*'
 ```
 
 API 테스트는 실제 컨트롤러, 입력 검증, 예외 처리기, `SecurityConfig`를 함께 사용한다.
@@ -75,3 +75,14 @@ REDIS_SERVER=/absolute/path/to/redis-server ./gradlew redisIntegrationTest
 ```sh
 ./gradlew redisIntegrationTest --tests '*RedisLoginSessionIntegrationTest.configuredNamespaceSeparatesSessionKeysByProfile'
 ```
+
+
+## 로그인·탈퇴 경합
+
+로그인과 탈퇴는 같은 회원 행을 잠근다. 비밀번호 확인 후 세션 발급 트랜잭션에서 회원 상태를
+재확인하고, Spring Session의 즉시 저장 모드로 인증 정보와 회원 ID 인덱스를 Redis에 저장한다.
+일반 인증 요청은 회원 상태를 별도 조회하지 않는다. Workspace 목록은 기존 조회에서 활성 회원만 허용한다.
+
+`WithdrawalIntegrationTest`는 실행 가능한 MySQL·Redis와 위의 환경 설정이 필요하다. 테스트용 DB에서
+`./gradlew test --tests '*WithdrawalIntegrationTest'`를 실행하면, 로그인 우선·탈퇴 우선 경합과
+세션 회수 실패 중의 접근 범위를 검사한다. 다른 서비스 테스트만 실행할 경우 이 클래스는 제외한다.

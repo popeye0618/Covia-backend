@@ -1,6 +1,8 @@
 package com.covia.api.auth.service;
 
 import com.covia.api.auth.error.AuthErrorCode;
+import com.covia.api.auth.security.LoginUserDetails;
+import com.covia.api.user.api.login.dto.LoginAccount;
 import com.covia.api.global.error.BizException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -10,7 +12,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
-import org.mockito.InjectMocks;
+import com.covia.api.user.api.UserWithdrawal;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -53,8 +55,15 @@ class LoginServiceTest {
     @Mock
     private SecurityContextRepository contextRepository;
 
-    @InjectMocks
+    @Mock
+    private UserWithdrawal users;
+
     private LoginService service;
+
+    @BeforeEach
+    void setUp() {
+        service = new LoginService(authenticationManager, new LoginSessionIssuer(users, sessionStrategy, contextRepository));
+    }
 
     private final MockHttpServletRequest request = new MockHttpServletRequest();
     private final MockHttpServletResponse response = new MockHttpServletResponse();
@@ -68,6 +77,7 @@ class LoginServiceTest {
     @Test
     void successfulLoginAuthenticatesBeforeRotatingSessionAndPersistingANewContext() {
         var authenticated = authenticatedUser();
+        when(users.isActiveForUpdate(42L)).thenReturn(true);
         var previousContext = SecurityContextHolder.getContext();
         when(authenticationManager.authenticate(any())).thenReturn(authenticated);
 
@@ -118,6 +128,7 @@ class LoginServiceTest {
     @Test
     void failedSessionStrategyDoesNotInstallOrPersistAuthentication() {
         var authenticated = authenticatedUser();
+        when(users.isActiveForUpdate(42L)).thenReturn(true);
         var failure = new SessionAuthenticationException("Session rejected");
         when(authenticationManager.authenticate(any())).thenReturn(authenticated);
         doThrow(failure).when(sessionStrategy).onAuthentication(authenticated, request, response);
@@ -129,9 +140,24 @@ class LoginServiceTest {
         assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
     }
 
+    @Test
+    void failedSessionWriteDiscardsPartiallyPublishedAuthentication() {
+        var authenticated = authenticatedUser();
+        var session = request.getSession();
+        when(authenticationManager.authenticate(any())).thenReturn(authenticated);
+        when(users.isActiveForUpdate(42L)).thenReturn(true);
+        doThrow(new IllegalStateException("Redis write failed"))
+                .when(contextRepository).saveContext(any(), same(request), same(response));
+
+        assertThatThrownBy(() -> service.login("member@example.com", "password", request, response))
+                .hasMessage("Redis write failed");
+        assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
+        assertThatThrownBy(() -> session.getAttribute("x")).isInstanceOf(IllegalStateException.class);
+    }
+
     private static Authentication authenticatedUser() {
         return UsernamePasswordAuthenticationToken.authenticated(
-                "member@example.com", null, List.of(new SimpleGrantedAuthority("ROLE_USER")));
+                new LoginUserDetails(new LoginAccount(42L, "member@example.com", null, "USER", true)), null, List.of(new SimpleGrantedAuthority("ROLE_USER")));
     }
 
     private static Stream<Arguments> authenticationFailures() {

@@ -49,7 +49,15 @@ public class WorkspaceMember {
     }
 
     public static WorkspaceMember join(Workspace workspace, Long userId) {
+        workspace.requireOpen();
         return new WorkspaceMember(workspace, userId);
+    }
+
+    public void leave(LocalDateTime leftAt) {
+        if (memberStatus == WorkspaceMemberStatus.ACTIVE) {
+            this.leftAt = Objects.requireNonNull(leftAt, "leftAt");
+            this.memberStatus = WorkspaceMemberStatus.LEFT;
+        }
     }
 
     @PrePersist
