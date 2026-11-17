@@ -1,5 +1,6 @@
 package com.covia.api.study;
 
+import com.covia.api.global.util.InviteTokenGenerator;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.FlywayException;
 import org.junit.jupiter.api.Test;
@@ -61,7 +62,7 @@ class StudyMigrationIntegrationTest {
         cutover.migrate();
         cutover.validate();
 
-        var removal = Flyway.configure().dataSource(source).load();
+        var removal = Flyway.configure().dataSource(source).target("10").load();
         // Detect unexpected retired data before dropping columns that affect visibility.
         db.update("update studies set archived_at='2025-01-01', retention_expires_at='2027-01-01' where id=102");
         assertThatThrownBy(removal::migrate).isInstanceOf(FlywayException.class)
@@ -92,5 +93,31 @@ class StudyMigrationIntegrationTest {
                 select count(*) from information_schema.columns where table_schema=database()
                     and column_name in ('workspace_id','operation_mode','archived_at','retention_expires_at','archive_reader')
                 """, Integer.class)).isZero();
+        assertThat(db.queryForObject("select recipient_email from study_invites where code_value='consumed'", String.class)).isNull();
+        // 같은 8자리 코드가 만료 후 다시 발급되어도 이전 이력을 보존한다.
+        db.update("""
+                insert into study_invites(study_id,issued_by_user_id,code_value,recipient_email,expires_at)
+                values(101,1,'consumed','invitee@example.test','2027-01-01')
+                """);
+        assertThat(db.queryForObject("select count(*) from study_invites where code_value='consumed'", Integer.class))
+                .isEqualTo(2);
+        db.update("""
+                insert into study_invites(study_id,issued_by_user_id,code_value,recipient_email,expires_at)
+                values(101,1,'ABCD2345','old@example.test','2026-01-01'),
+                      (101,1,'ABCD2345','new@example.test','2027-01-01')
+                """);
+        var emailTokens = Flyway.configure().dataSource(source).load();
+        emailTokens.migrate();
+        emailTokens.validate();
+        assertThat(db.queryForObject("select token_hash from study_invites where recipient_email='old@example.test'", String.class)).isNull();
+        assertThat(db.queryForObject("select token_hash from study_invites where recipient_email='new@example.test'", String.class))
+                .isEqualTo(InviteTokenGenerator.hash("ABCD2345"));
+        assertThat(db.queryForObject("select year(expires_at) from study_invites where recipient_email='new@example.test'", Integer.class))
+                .isEqualTo(2027);
+        db.update("""
+                insert into study_invites(study_id,issued_by_user_id,token_hash,recipient_email,expires_at)
+                values(101,1,?,'fresh@example.test','2027-01-01')
+                """, InviteTokenGenerator.hash("new-token"));
+        assertThat(db.queryForObject("select code_value from study_invites where recipient_email='fresh@example.test'", String.class)).isNull();
     }
 }
