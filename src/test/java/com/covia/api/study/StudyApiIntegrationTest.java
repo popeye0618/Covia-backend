@@ -260,6 +260,133 @@ class StudyApiIntegrationTest {
                 .andExpect(jsonPath("$.data.description").doesNotExist());
     }
 
+    @Test
+    void leaderChangesOnlySubmittedPermissionsAndMembersSeeThemOnTheNextRead() throws Exception {
+        long a = createId("{\"SET_COMMON_TASK\":\"LEADER_ONLY\"}");
+        long b = createId("{}");
+        jdbc.update("insert into study_members(study_id,user_id) values (?,?),(?,?)", a, other, b, other);
+        String changes = """
+                {"permissions":{"CREATE_SESSION":"LEADER_AND_OPERATORS","REMOVE_VIDEO_PARTICIPANT":"LEADER_AND_OPERATORS"}}
+                """;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            updatePermissions(leader, a, changes).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.myRole").value("LEADER"))
+                    .andExpect(jsonPath("$.data.allowedActions.length()").value(8))
+                    .andExpect(jsonPath("$.data.permissions.SET_COMMON_TASK").value("LEADER_ONLY"))
+                    .andExpect(jsonPath("$.data.permissions.EDIT_SESSION").value("ALL_MEMBERS"))
+                    .andExpect(jsonPath("$.data.title").value("Java"));
+        }
+        read(other, "/api/studies/" + a)
+                .andExpect(jsonPath("$.data.allowedActions", not(hasItem("CREATE_SESSION"))))
+                .andExpect(jsonPath("$.data.allowedActions", hasItem("EDIT_SESSION")));
+        read(other, "/api/studies/" + b)
+                .andExpect(jsonPath("$.data.allowedActions", hasItem("CREATE_SESSION")));
+        jdbc.update("update study_members set member_role='OPERATOR' where study_id=? and user_id=?", a, other);
+        read(other, "/api/studies/" + a)
+                .andExpect(jsonPath("$.data.allowedActions", hasItem("CREATE_SESSION")))
+                .andExpect(jsonPath("$.data.allowedActions", hasItem("REMOVE_VIDEO_PARTICIPANT")))
+                .andExpect(jsonPath("$.data.allowedActions", not(hasItem("REMOVE_STUDY_MEMBER"))));
+        updatePermissions(leader, a, "{\"permissions\":{\"CREATE_SESSION\":\"LEADER_ONLY\"}}")
+                .andExpect(status().isOk());
+        read(other, "/api/studies/" + a).andExpect(jsonPath("$.data.allowedActions", not(hasItem("CREATE_SESSION"))));
+        updatePermissions(leader, a, "{\"permissions\":{\"CREATE_SESSION\":\"ALL_MEMBERS\"}}")
+                .andExpect(status().isOk());
+        read(other, "/api/studies/" + a).andExpect(jsonPath("$.data.allowedActions", hasItem("CREATE_SESSION")));
+        assertThat(jdbc.queryForObject("select count(*) from study_action_permissions where study_id=?", Long.class, a))
+                .isEqualTo(8);
+    }
+
+    @Test
+    void onlyTheCurrentLeaderCanChangePermissions() throws Exception {
+        long id = createId("{}");
+        String body = "{\"permissions\":{\"CREATE_SESSION\":\"LEADER_ONLY\"}}";
+        updatePermissions(other, id, body).andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("STUDY_ERR-001"));
+        jdbc.update("insert into study_members(study_id,user_id) values (?,?)", id, other);
+        for (String role : List.of("MEMBER", "OPERATOR")) {
+            jdbc.update("update study_members set member_role=? where study_id=? and user_id=?", role, id, other);
+            updatePermissions(other, id, body).andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("STUDY_ERR-005"));
+        }
+        jdbc.update("update studies set leader_user_id=? where id=?", other, id);
+        updatePermissions(leader, id, body).andExpect(status().isForbidden());
+        read(other, "/api/studies/" + id).andExpect(jsonPath("$.data.permissions.CREATE_SESSION").value("ALL_MEMBERS"));
+        updatePermissions(other, id, body).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.permissions.CREATE_SESSION").value("LEADER_ONLY"));
+    }
+
+    @Test
+    void permissionsRequireAuthenticationCsrfAndActiveAccess() throws Exception {
+        long id = createId("{}");
+        String body = "{\"permissions\":{\"CREATE_SESSION\":\"LEADER_ONLY\"}}";
+        mvc.perform(patch("/api/studies/{id}/permissions", id).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isUnauthorized());
+        mvc.perform(patch("/api/studies/{id}/permissions", id).with(user(principal(leader)))
+                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isForbidden());
+        updatePermissions(leader, -1, body).andExpect(status().isNotFound());
+        for (String state : List.of("LEFT", "REMOVED")) {
+            jdbc.update("update study_members set member_status=? where study_id=? and user_id=?", state, id, leader);
+            updatePermissions(leader, id, body).andExpect(status().isNotFound());
+        }
+        jdbc.update("update study_members set member_status='ACTIVE' where study_id=? and user_id=?", id, leader);
+        jdbc.update("update users set status='WITHDRAWN' where id=?", leader);
+        updatePermissions(leader, id, body).andExpect(status().isNotFound());
+        jdbc.update("update users set status='ACTIVE' where id=?", leader);
+        jdbc.update("update studies set deleted_at=now() where id=?", id);
+        updatePermissions(leader, id, body).andExpect(status().isNotFound());
+        assertThat(jdbc.queryForObject("""
+                select allowed_scope from study_action_permissions where study_id=? and action_name='CREATE_SESSION'
+                """, String.class, id)).isEqualTo("ALL_MEMBERS");
+    }
+
+    @Test
+    void invalidPermissionUpdatesAreRejectedAsAWhole() throws Exception {
+        long id = createId("{\"END_SESSION\":\"LEADER_ONLY\"}");
+        var before = read(leader, "/api/studies/" + id).andReturn().getResponse();
+        var original = json.readTree(before.getContentAsByteArray()).at("/data/permissions");
+        for (String body : List.of("{}", "{\"permissions\":null}", "{\"permissions\":{}}",
+                "{\"permissions\":{\"DELETE_STUDY\":\"ALL_MEMBERS\"}}",
+                "{\"permissions\":{\"CREATE_SESSION\":\"UNKNOWN\"}}",
+                "{\"permissions\":{\"CREATE_SESSION\":0}}",
+                "{\"permissions\":{\"CREATE_SESSION\":\"LEADER_ONLY\"},\"leaderUserId\":1}")) {
+            updatePermissions(leader, id, body).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("COM_ERR-001"));
+        }
+        for (String invalid : List.of("\"REMOVE_STUDY_MEMBER\":\"ALL_MEMBERS\"",
+                "\"REMOVE_VIDEO_PARTICIPANT\":\"ALL_MEMBERS\"", "\"EDIT_SESSION\":null")) {
+            updatePermissions(leader, id, "{\"permissions\":{\"CREATE_SESSION\":\"LEADER_ONLY\"," + invalid + "}}")
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("STUDY_ERR-002"));
+        }
+        var after = read(leader, "/api/studies/" + id).andReturn().getResponse();
+        assertThat(json.readTree(after.getContentAsByteArray()).at("/data/permissions")).isEqualTo(original);
+    }
+
+    @Test
+    void concurrentPermissionChangesPreserveBothActions() throws Exception {
+        long id = createId("{}");
+        var together = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var changes = List.of("CREATE_SESSION", "SET_COMMON_TASK");
+            var tasks = changes.stream().<Callable<Void>>map(action -> () -> {
+                together.await(5, TimeUnit.SECONDS);
+                updatePermissions(leader, id, "{\"permissions\":{\"" + action + "\":\"LEADER_ONLY\"}}")
+                        .andExpect(status().isOk());
+                return null;
+            }).toList();
+            for (var result : pool.invokeAll(tasks, 10, TimeUnit.SECONDS)) {
+                result.get();
+            }
+        }
+        read(leader, "/api/studies/" + id).andExpect(jsonPath("$.data.permissions.CREATE_SESSION").value("LEADER_ONLY"))
+                .andExpect(jsonPath("$.data.permissions.SET_COMMON_TASK").value("LEADER_ONLY"))
+                .andExpect(jsonPath("$.data.permissions.EDIT_SESSION").value("ALL_MEMBERS"));
+    }
+
+    private ResultActions updatePermissions(long userId, long id, String body) throws Exception {
+        return mvc.perform(patch("/api/studies/{id}/permissions", id).with(user(principal(userId))).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content(body));
+    }
+
     private ResultActions update(long userId, long id, String body) throws Exception {
         return mvc.perform(patch("/api/studies/{id}", id).with(user(principal(userId))).with(csrf())
                 .contentType(MediaType.APPLICATION_JSON).content(body));

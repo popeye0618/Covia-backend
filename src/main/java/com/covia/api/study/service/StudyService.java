@@ -3,6 +3,7 @@ package com.covia.api.study.service;
 import com.covia.api.global.error.BizException;
 import com.covia.api.study.dto.StudyCreateIn;
 import com.covia.api.study.dto.StudyOut;
+import com.covia.api.study.dto.StudyPermissionsUpdateIn;
 import com.covia.api.study.dto.StudyUpdateIn;
 import com.covia.api.study.entity.Study;
 import com.covia.api.study.entity.StudyMember;
@@ -42,6 +43,13 @@ public class StudyService {
     public StudyOut update(Long userId, Long studyId, StudyUpdateIn input) {
         var member = requireLeaderForUpdate(userId, studyId);
         member.getStudy().updateDetails(input.title(), input.purpose(), input.description(), input.descriptionProvided());
+        return StudyOut.from(member);
+    }
+
+    @Transactional
+    public StudyOut updatePermissions(Long userId, Long studyId, StudyPermissionsUpdateIn input) {
+        var member = requireLeaderForUpdate(userId, studyId);
+        member.getStudy().updatePermissions(input.permissions());
         return StudyOut.from(member);
     }
 

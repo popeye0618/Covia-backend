@@ -5,6 +5,7 @@ import com.covia.api.global.response.ApiResponse;
 import com.covia.api.global.response.CommonSuccessCode;
 import com.covia.api.study.dto.StudyCreateIn;
 import com.covia.api.study.dto.StudyOut;
+import com.covia.api.study.dto.StudyPermissionsUpdateIn;
 import com.covia.api.study.dto.StudyUpdateIn;
 import com.covia.api.study.service.StudyService;
 import jakarta.validation.Valid;
@@ -43,5 +44,12 @@ public class StudyController {
                                                         @PathVariable Long studyId,
                                                         @Valid @RequestBody StudyUpdateIn input) {
         return ApiResponse.ok(CommonSuccessCode.OK, null, studies.update(user.getUserId(), studyId, input));
+    }
+
+    @PatchMapping("/{studyId:[0-9]+}/permissions")
+    public ResponseEntity<ApiResponse<StudyOut>> updatePermissions(@AuthenticationPrincipal LoginUserDetails user,
+                                                                 @PathVariable Long studyId,
+                                                                 @Valid @RequestBody StudyPermissionsUpdateIn input) {
+        return ApiResponse.ok(CommonSuccessCode.OK, null, studies.updatePermissions(user.getUserId(), studyId, input));
     }
 }

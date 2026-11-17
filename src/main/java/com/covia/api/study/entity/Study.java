@@ -63,4 +63,9 @@ public class Study {
             this.description = description;
         }
     }
+
+    public void updatePermissions(Map<StudyAction, PermissionScope> changes) {
+        StudyAction.validatePermissions(changes);
+        permissions.putAll(changes);
+    }
 }
