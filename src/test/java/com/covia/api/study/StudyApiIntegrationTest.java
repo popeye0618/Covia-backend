@@ -20,7 +20,12 @@ import org.springframework.web.context.WebApplicationContext;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasItem;
@@ -31,6 +36,7 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -154,6 +160,109 @@ class StudyApiIntegrationTest {
     void archiveRoutesAreRemoved() throws Exception {
         read(leader, "/api/studies/archives").andExpect(status().isNotFound());
         read(leader, "/api/studies/archives/1").andExpect(status().isNotFound());
+    }
+
+    @Test
+    void leaderCanPatchIndividualFieldsAndClearDescription() throws Exception {
+        long id = createId("{\"CREATE_SESSION\":\"LEADER_ONLY\"}");
+        update(leader, id, """
+                {"title":"  자바  ", "purpose":"  코드 리뷰  ", "description":"  매주 금요일  "}
+                """).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.title").value("자바"))
+                .andExpect(jsonPath("$.data.purpose").value("코드 리뷰"))
+                .andExpect(jsonPath("$.data.description").value("매주 금요일"))
+                .andExpect(jsonPath("$.data.myRole").value("LEADER"))
+                .andExpect(jsonPath("$.data.permissions.CREATE_SESSION").value("LEADER_ONLY"));
+        update(leader, id, "{\"purpose\":\"격주 코드 리뷰\"}").andExpect(status().isOk());
+        read(leader, "/api/studies/" + id).andExpect(jsonPath("$.data.title").value("자바"))
+                .andExpect(jsonPath("$.data.purpose").value("격주 코드 리뷰"))
+                .andExpect(jsonPath("$.data.description").value("매주 금요일"));
+        for (String clear : List.of("null", "\"   \"")) {
+            update(leader, id, "{\"description\":\"소개\"}").andExpect(status().isOk());
+            update(leader, id, "{\"description\":" + clear + "}").andExpect(status().isOk());
+            read(leader, "/api/studies/" + id).andExpect(jsonPath("$.data.description").doesNotExist());
+        }
+    }
+
+    @Test
+    void editAuthorityBelongsOnlyToTheCurrentLeaderOfThisStudy() throws Exception {
+        long id = createId("{}");
+        String change = "{\"title\":\"새 이름\"}";
+        update(other, id, change).andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("STUDY_ERR-001"));
+        jdbc.update("insert into study_members(study_id,user_id) values (?,?)", id, other);
+        update(other, id, change).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("STUDY_ERR-005"));
+        jdbc.update("update study_members set member_role='OPERATOR' where study_id=? and user_id=?", id, other);
+        update(other, id, change).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("STUDY_ERR-005"));
+        jdbc.update("update studies set leader_user_id=? where id=?", other, id);
+        update(leader, id, change).andExpect(status().isForbidden());
+        read(leader, "/api/studies/" + id).andExpect(jsonPath("$.data.title").value("Java"));
+        update(other, id, change).andExpect(status().isOk()).andExpect(jsonPath("$.data.leaderUserId").value(other));
+    }
+
+    @Test
+    void concurrentPatchesOfDifferentFieldsAreBothPreserved() throws Exception {
+        long id = createId("{}");
+        var together = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var changes = List.of("{\"title\":\"새 이름\"}", "{\"purpose\":\"새 목적\"}");
+            var tasks = changes.stream().<Callable<Void>>map(body -> () -> {
+                together.await(5, TimeUnit.SECONDS);
+                update(leader, id, body).andExpect(status().isOk());
+                return null;
+            }).toList();
+            for (var result : pool.invokeAll(tasks, 10, TimeUnit.SECONDS)) {
+                result.get();
+            }
+        }
+        read(leader, "/api/studies/" + id).andExpect(jsonPath("$.data.title").value("새 이름"))
+                .andExpect(jsonPath("$.data.purpose").value("새 목적"));
+    }
+
+    @Test
+    void patchRequiresAuthenticationCsrfAndActiveAccess() throws Exception {
+        long id = createId("{}");
+        String change = "{\"title\":\"새 이름\"}";
+        mvc.perform(patch("/api/studies/{id}", id).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                .content(change)).andExpect(status().isUnauthorized());
+        mvc.perform(patch("/api/studies/{id}", id).with(user(principal(leader))).contentType(MediaType.APPLICATION_JSON)
+                .content(change)).andExpect(status().isForbidden());
+        update(leader, -1, change).andExpect(status().isNotFound());
+        for (String state : List.of("LEFT", "REMOVED")) {
+            jdbc.update("update study_members set member_status=? where study_id=? and user_id=?", state, id, leader);
+            update(leader, id, change).andExpect(status().isNotFound());
+        }
+        jdbc.update("update study_members set member_status='ACTIVE' where study_id=? and user_id=?", id, leader);
+        jdbc.update("update users set status='SUSPENDED' where id=?", leader);
+        update(leader, id, change).andExpect(status().isNotFound());
+        jdbc.update("update users set status='ACTIVE' where id=?", leader);
+        jdbc.update("update studies set deleted_at=now() where id=?", id);
+        update(leader, id, change).andExpect(status().isNotFound());
+        assertThat(jdbc.queryForObject("select title from studies where id=?", String.class, id)).isEqualTo("Java");
+    }
+
+    @Test
+    void invalidPatchIsRejectedInFull() throws Exception {
+        long id = createId("{}");
+        for (String body : List.of("{}", "null", "[]", "{\"title\":null}", "{\"purpose\":null}",
+                "{\"title\":\" \"}", "{\"purpose\":\"\"}", "{\"title\":123}", "{\"description\":true}",
+                "{\"title\":\"바뀌면 안 됨\",\"leaderUserId\":1}", "{\"permissions\":{}}", "{\"descriptionProvided\":true}",
+                json.writeValueAsString(Map.of("title", "a".repeat(121))),
+                json.writeValueAsString(Map.of("purpose", "a".repeat(256))),
+                json.writeValueAsString(Map.of("title", "바뀌면 안 됨", "description", "a".repeat(2001))))) {
+            update(leader, id, body).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("COM_ERR-001"));
+        }
+        read(leader, "/api/studies/" + id).andExpect(jsonPath("$.data.title").value("Java"))
+                .andExpect(jsonPath("$.data.purpose").value("서로 코드 리뷰하기"))
+                .andExpect(jsonPath("$.data.description").doesNotExist());
+    }
+
+    private ResultActions update(long userId, long id, String body) throws Exception {
+        return mvc.perform(patch("/api/studies/{id}", id).with(user(principal(userId))).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content(body));
     }
 
     private long register() {

@@ -3,8 +3,10 @@ package com.covia.api.study.service;
 import com.covia.api.global.error.BizException;
 import com.covia.api.study.dto.StudyCreateIn;
 import com.covia.api.study.dto.StudyOut;
+import com.covia.api.study.dto.StudyUpdateIn;
 import com.covia.api.study.entity.Study;
 import com.covia.api.study.entity.StudyMember;
+import com.covia.api.study.enums.StudyRole;
 import com.covia.api.study.error.StudyErrorCode;
 import com.covia.api.study.repository.StudyMemberRepository;
 import com.covia.api.study.repository.StudyRepository;
@@ -34,6 +36,25 @@ public class StudyService {
 
     public List<StudyOut> list(Long userId) {
         return members.findVisible(userId, null).stream().map(StudyOut::from).toList();
+    }
+
+    @Transactional
+    public StudyOut update(Long userId, Long studyId, StudyUpdateIn input) {
+        var member = requireLeaderForUpdate(userId, studyId);
+        member.getStudy().updateDetails(input.title(), input.purpose(), input.description(), input.descriptionProvided());
+        return StudyOut.from(member);
+    }
+
+    private StudyMember requireLeaderForUpdate(Long userId, Long studyId) {
+        if (!accounts.lockAndCheckActive(userId)) {
+            throw new BizException(StudyErrorCode.STUDY_NOT_FOUND);
+        }
+        var member = members.findActiveForUpdate(userId, studyId)
+                .orElseThrow(() -> new BizException(StudyErrorCode.STUDY_NOT_FOUND));
+        if (member.effectiveRole() != StudyRole.LEADER) {
+            throw new BizException(StudyErrorCode.LEADER_REQUIRED);
+        }
+        return member;
     }
 
     public StudyOut detail(Long userId, Long studyId) {

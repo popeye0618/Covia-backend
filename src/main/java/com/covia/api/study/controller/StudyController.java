@@ -5,6 +5,7 @@ import com.covia.api.global.response.ApiResponse;
 import com.covia.api.global.response.CommonSuccessCode;
 import com.covia.api.study.dto.StudyCreateIn;
 import com.covia.api.study.dto.StudyOut;
+import com.covia.api.study.dto.StudyUpdateIn;
 import com.covia.api.study.service.StudyService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -35,5 +36,12 @@ public class StudyController {
     public ResponseEntity<ApiResponse<StudyOut>> detail(@AuthenticationPrincipal LoginUserDetails user,
                                                         @PathVariable Long studyId) {
         return ApiResponse.ok(CommonSuccessCode.OK, null, studies.detail(user.getUserId(), studyId));
+    }
+
+    @PatchMapping("/{studyId:[0-9]+}")
+    public ResponseEntity<ApiResponse<StudyOut>> update(@AuthenticationPrincipal LoginUserDetails user,
+                                                        @PathVariable Long studyId,
+                                                        @Valid @RequestBody StudyUpdateIn input) {
+        return ApiResponse.ok(CommonSuccessCode.OK, null, studies.update(user.getUserId(), studyId, input));
     }
 }

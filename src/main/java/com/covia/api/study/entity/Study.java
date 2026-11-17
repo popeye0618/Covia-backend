@@ -51,4 +51,16 @@ public class Study {
         this.permissions = StudyAction.initialPermissions(overrides);
         this.createdAt = LocalDateTime.now().truncatedTo(ChronoUnit.MICROS);
     }
+
+    public void updateDetails(String title, String purpose, String description, boolean descriptionProvided) {
+        if (title != null) {
+            this.title = title;
+        }
+        if (purpose != null) {
+            this.purpose = purpose;
+        }
+        if (descriptionProvided) {
+            this.description = description;
+        }
+    }
 }

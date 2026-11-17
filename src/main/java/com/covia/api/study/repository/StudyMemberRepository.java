@@ -1,12 +1,15 @@
 package com.covia.api.study.repository;
 
 import com.covia.api.study.entity.StudyMember;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 
 public interface StudyMemberRepository extends JpaRepository<StudyMember, Long> {
 
@@ -18,6 +21,14 @@ public interface StudyMemberRepository extends JpaRepository<StudyMember, Long> 
             order by s.id
             """)
     List<StudyMember> findVisible(Long userId, Long studyId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+            select m from StudyMember m join fetch m.study s
+            where s.id = :studyId and s.deletedAt is null
+              and m.userId = :userId and m.memberStatus = ACTIVE
+            """)
+    Optional<StudyMember> findActiveForUpdate(Long userId, Long studyId);
 
     @Modifying
     @Query("""
