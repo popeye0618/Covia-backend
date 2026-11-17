@@ -20,14 +20,14 @@ API 테스트는 실제 컨트롤러, 입력 검증, 예외 처리기, `Security
 mock으로 대체하므로 MySQL, Redis, SMTP 환경 변수 없이 실행할 수 있다.
 기존 `BackendApplicationTests`는 이 명령의 실행 범위에 포함되지 않는다.
 
-전체 애플리케이션 컨텍스트 테스트까지 실행하려면 로컬 MySQL·Redis를 준비하고,
-`backend` 디렉터리에서 `.env.local`을 환경변수로 내보낸 뒤 실행한다.
+전체 테스트는 전용 MySQL 데이터베이스와 Redis를 사용한다. 앱 부팅 시 Flyway가 V9까지 적용되어 기존 공간 테이블을 제거한다. `backend` 디렉터리에서 설정을 내보내고 `DB_URL`을 테스트 전용 데이터베이스로 지정한다.
 Spring Boot와 Gradle은 `.env.local`을 자동으로 읽지 않는다.
 
 ```sh
 set -a
 source .env.local
 set +a
+export DB_URL="jdbc:mysql://127.0.0.1:3306/covia_test"
 ./gradlew test redisIntegrationTest
 ```
 
@@ -81,8 +81,24 @@ REDIS_SERVER=/absolute/path/to/redis-server ./gradlew redisIntegrationTest
 
 로그인과 탈퇴는 같은 회원 행을 잠근다. 비밀번호 확인 후 세션 발급 트랜잭션에서 회원 상태를
 재확인하고, Spring Session의 즉시 저장 모드로 인증 정보와 회원 ID 인덱스를 Redis에 저장한다.
-일반 인증 요청은 회원 상태를 별도 조회하지 않는다. Workspace 목록은 기존 조회에서 활성 회원만 허용한다.
+일반 인증 요청은 회원 상태를 별도 조회하지 않는다. 내 스터디 목록과 상세는 현재 계정과 멤버십 상태를 확인한다.
 
 `WithdrawalIntegrationTest`는 실행 가능한 MySQL·Redis와 위의 환경 설정이 필요하다. 테스트용 DB에서
 `./gradlew test --tests '*WithdrawalIntegrationTest'`를 실행하면, 로그인 우선·탈퇴 우선 경합과
 세션 회수 실패 중의 접근 범위를 검사한다. 다른 서비스 테스트만 실행할 경우 이 클래스는 제외한다.
+
+
+## 스터디와 DB 전환 검증
+
+`StudyApiIntegrationTest`는 회원의 빈 목록, 개설과 여덟 권한, 역할별 조회, 다른 스터디 데이터의 격리, 권한 INSERT 실패 시 전체 롤백, 폐기된 보관 경로의 접근 차단을 검증한다.
+정보 수정 테스트는 생략한 필드 보존, 소개 지우기, 서로 다른 필드의 동시 수정, 입력 오류 시 변경 거절, 현재 장·운영자·스터디원·비멤버의 접근 차이를 검증한다.
+권한 설정 테스트는 부분 변경과 재시도, 다른 스터디의 설정 보존, 멤버 조회에 즉시 반영되는 허용 행동, 장 전용 권한, 입력 오류 시 전체 변경 거절, 동시 변경의 보존을 검증한다.
+
+`StudyMigrationIntegrationTest`는 `COVIA_MIGRATION_TEST_URL`에 별도의 **빈** MySQL DB를 지정한 경우에 실행한다. 인증은 `DB_USERNAME`·`DB_PASSWORD`를 공유한다. V3에 표본 데이터를 만들고 V7까지 올린 뒤, 장 미지정으로 인한 V8 중단, 명시적인 장 지정 후 재실행, V9까지 적용 후 행·접근권·초대 보존과 보관 전용 컬럼 제거를 검사한다. 검증 후 스키마를 남기므로 새 검증에는 새 빈 DB를 지정한다.
+
+```sh
+COVIA_MIGRATION_TEST_URL='jdbc:mysql://127.0.0.1:3306/covia_migration_test' \
+  ./gradlew --rerun-tasks test redisIntegrationTest
+```
+
+2026-11-15에 격리된 MySQL·Redis에서 기본 테스트 149건(스터디 이관 테스트 포함)과 Redis 통합 테스트 23건이 모두 통과했다.
