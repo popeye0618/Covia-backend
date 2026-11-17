@@ -31,7 +31,9 @@ public class SecurityConfig {
             "/api/auth/signup",
             "/api/auth/signup/email/code",
             "/api/auth/signup/email/verify",
-            "/api/auth/login"
+            "/api/auth/login",
+            "/api/study-invites/preview",
+            "/api/study-invites/email/preview"
     };
 
     private static final String[] PUBLIC_GET_PATHS = {

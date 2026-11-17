@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="ko" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Covia 스터디 초대</title>
+</head>
+<body style="margin: 0; padding: 0; background-color: #f4f6fa; color: #182230; font-family: -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', Arial, sans-serif;">
+<div style="display: none; max-height: 0; overflow: hidden; opacity: 0; mso-hide: all;">
+    Covia 스터디 초대를 확인하고 참여 여부를 선택해주세요.
+</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f6fa">
+    <tr>
+        <td align="center" style="padding: 40px 16px;">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+                   style="max-width: 560px;">
+                <tr>
+                    <td style="padding: 0 8px 24px;">
+                        <span style="color: #315de8; font-size: 28px; font-weight: 800; letter-spacing: -1px;">covia</span>
+                    </td>
+                </tr>
+                <tr>
+                    <td bgcolor="#ffffff" style="padding: 36px 24px; border: 1px solid #e3e8f0; border-radius: 16px;">
+                        <p style="margin: 0 0 12px; color: #315de8; font-size: 13px; font-weight: 700;">스터디 초대</p>
+                        <h1 style="margin: 0 0 16px; font-size: 25px; line-height: 1.45; letter-spacing: -0.7px;">
+                            스터디 초대가 도착했습니다
+                        </h1>
+                        <p style="margin: 0 0 16px; font-size: 16px; line-height: 1.8; word-break: break-word;">
+                            <strong th:text="${studyTitle}">자바 스터디</strong>에 초대되었습니다.
+                        </p>
+                        <p style="margin: 0 0 28px; color: #526174; font-size: 14px; line-height: 1.8;">
+                            아래 버튼을 눌러 스터디를 확인하고 참여 여부를 선택해주세요.<br>
+                            초대받은 이메일로 로그인하거나 회원가입한 뒤 참여할 수 있습니다.
+                        </p>
+                        <table role="presentation" cellpadding="0" cellspacing="0" border="0">
+                            <tr>
+                                <td bgcolor="#315de8" style="border-radius: 6px;">
+                                    <a th:href="${inviteUrl}"
+                                       style="display: inline-block; padding: 14px 24px; color: #ffffff; font-size: 15px; font-weight: 700; text-decoration: none;">
+                                        초대 확인하기
+                                    </a>
+                                </td>
+                            </tr>
+                        </table>
+                        <p style="margin: 24px 0 0; color: #526174; font-size: 13px; line-height: 1.8;">
+                            초대는 발급 후 <strong th:text="${expiresInHours}">24</strong>시간 동안 유효합니다.
+                            <br>
+                            유효기간:
+                            <span th:text="${expiresAtText}">2026-11-17 18:00</span> (한국시간)
+                        </p>
+                        <p style="margin: 20px 0 0; color: #748095; font-size: 12px; line-height: 1.8;">
+                            원하지 않는 초대라면 이 메일을 무시하셔도 됩니다.
+                        </p>
+                    </td>
+                </tr>
+                <tr>
+                    <td align="center" style="padding: 24px 16px 0; color: #8993a3; font-size: 12px; line-height: 1.8;">
+                        함께 배우는 공간, Covia<br>
+                        이 메일은 발신 전용입니다.
+                    </td>
+                </tr>
+            </table>
+        </td>
+    </tr>
+</table>
+</body>
+</html>

@@ -91,6 +91,9 @@ management:
 app:
   mail:
     from: ${MAIL_FROM}
+  study-invite:
+    namespace: covia:study-invite:${SPRING_PROFILES_ACTIVE}
+    page-url: ${FRONTEND_INVITE_URL:http://localhost:3000/invite}
 
 logging:
   level:
