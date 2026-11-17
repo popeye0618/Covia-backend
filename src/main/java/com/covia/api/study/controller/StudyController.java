@@ -4,6 +4,7 @@ import com.covia.api.auth.security.LoginUserDetails;
 import com.covia.api.global.response.ApiResponse;
 import com.covia.api.global.response.CommonSuccessCode;
 import com.covia.api.study.dto.StudyCreateIn;
+import com.covia.api.study.dto.StudyMemberOut;
 import com.covia.api.study.dto.StudyOut;
 import com.covia.api.study.dto.StudyPermissionsUpdateIn;
 import com.covia.api.study.dto.StudyUpdateIn;
@@ -37,6 +38,14 @@ public class StudyController {
     public ResponseEntity<ApiResponse<StudyOut>> detail(@AuthenticationPrincipal LoginUserDetails user,
                                                         @PathVariable Long studyId) {
         return ApiResponse.ok(CommonSuccessCode.OK, null, studies.detail(user.getUserId(), studyId));
+    }
+
+    @GetMapping("/{studyId:[0-9]+}/members")
+    public ResponseEntity<ApiResponse<List<StudyMemberOut>>> listMembers(
+            @AuthenticationPrincipal LoginUserDetails user,
+            @PathVariable Long studyId
+    ) {
+        return ApiResponse.ok(CommonSuccessCode.OK, null, studies.listMembers(user.getUserId(), studyId));
     }
 
     @PatchMapping("/{studyId:[0-9]+}")

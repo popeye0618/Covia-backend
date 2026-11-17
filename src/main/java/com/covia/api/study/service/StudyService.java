@@ -2,6 +2,7 @@ package com.covia.api.study.service;
 
 import com.covia.api.global.error.BizException;
 import com.covia.api.study.dto.StudyCreateIn;
+import com.covia.api.study.dto.StudyMemberOut;
 import com.covia.api.study.dto.StudyOut;
 import com.covia.api.study.dto.StudyPermissionsUpdateIn;
 import com.covia.api.study.dto.StudyUpdateIn;
@@ -37,6 +38,15 @@ public class StudyService {
 
     public List<StudyOut> list(Long userId) {
         return members.findVisible(userId, null).stream().map(StudyOut::from).toList();
+    }
+
+    public List<StudyMemberOut> listMembers(Long userId, Long studyId) {
+        var result = members.findVisibleMembers(userId, studyId);
+        // 조회 가능한 활성 멤버라면 본인도 결과에 포함된다.
+        if (result.isEmpty()) {
+            throw new BizException(StudyErrorCode.STUDY_NOT_FOUND);
+        }
+        return result;
     }
 
     @Transactional

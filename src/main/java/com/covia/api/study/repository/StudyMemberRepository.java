@@ -1,5 +1,6 @@
 package com.covia.api.study.repository;
 
+import com.covia.api.study.dto.StudyMemberOut;
 import com.covia.api.study.entity.StudyMember;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -22,6 +23,23 @@ public interface StudyMemberRepository extends JpaRepository<StudyMember, Long> 
             """)
     List<StudyMember> findVisible(Long userId, Long studyId);
 
+    @Query("""
+            select new com.covia.api.study.dto.StudyMemberOut(
+                m.id, m.userId, u.displayName, m.memberRole, m.joinedAt, s.leaderUserId)
+            from StudyMember m join m.study s join User u on u.id = m.userId
+            where s.id = :studyId and s.deletedAt is null
+              and m.memberStatus = ACTIVE and u.status = ACTIVE
+              and exists (
+                  select viewer.id from StudyMember viewer join User account on account.id = viewer.userId
+                  where viewer.study.id = s.id and viewer.userId = :userId
+                    and viewer.memberStatus = ACTIVE and account.status = ACTIVE
+              )
+            order by case when m.userId = s.leaderUserId then 0
+                          when m.memberRole = OPERATOR then 1 else 2 end,
+                     m.joinedAt, m.id
+            """)
+    List<StudyMemberOut> findVisibleMembers(Long userId, Long studyId);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""
             select m from StudyMember m join fetch m.study s
@@ -37,4 +55,6 @@ public interface StudyMemberRepository extends JpaRepository<StudyMember, Long> 
               and m.study.id in (select s.id from Study s where s.deletedAt is null)
             """)
     int leaveActiveStudies(Long userId, LocalDateTime withdrawnAt);
+
+    Optional<StudyMember> findByStudy_IdAndUserId(Long studyId, Long userId);
 }
