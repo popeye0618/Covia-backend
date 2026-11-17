@@ -1,6 +1,7 @@
 package com.covia.api.auth.service;
 
 import com.covia.api.auth.dto.SignupIn;
+import com.covia.api.user.api.UserRegistration;
 import com.covia.api.auth.error.AuthErrorCode;
 import com.covia.api.global.error.BizException;
 import com.covia.api.user.error.UserErrorCode;
@@ -33,7 +34,7 @@ class SignupServiceTest {
     private static final String PASSWORD_HASH = "{bcrypt}stored-password-hash";
 
     @Mock
-    private SignupPersistenceService signupPersistenceService;
+    private UserRegistration userRegistration;
 
     @Mock
     private PasswordEncoder passwordEncoder;
@@ -50,10 +51,10 @@ class SignupServiceTest {
 
         service.signup(SESSION, INPUT);
 
-        var order = inOrder(verificationService, passwordEncoder, signupPersistenceService);
+        var order = inOrder(verificationService, passwordEncoder, userRegistration);
         order.verify(verificationService).requireVerified(SESSION, INPUT.email());
         order.verify(passwordEncoder).encode(INPUT.password());
-        order.verify(signupPersistenceService).register(INPUT.email(), PASSWORD_HASH, INPUT.displayName());
+        order.verify(userRegistration).registerEmail(INPUT.email(), PASSWORD_HASH, INPUT.displayName());
         order.verify(verificationService).clearVerified(SESSION, INPUT.email());
         order.verifyNoMoreInteractions();
     }
@@ -65,7 +66,7 @@ class SignupServiceTest {
 
         assertThatThrownBy(() -> service.signup(SESSION, INPUT)).isSameAs(failure);
 
-        verifyNoInteractions(passwordEncoder, signupPersistenceService);
+        verifyNoInteractions(passwordEncoder, userRegistration);
         verify(verificationService, never()).clearVerified(SESSION, INPUT.email());
     }
 
@@ -76,7 +77,7 @@ class SignupServiceTest {
 
         assertThatThrownBy(() -> service.signup(SESSION, INPUT)).isSameAs(failure);
 
-        verifyNoInteractions(signupPersistenceService);
+        verifyNoInteractions(userRegistration);
         verify(verificationService, never()).clearVerified(SESSION, INPUT.email());
     }
 
@@ -84,7 +85,7 @@ class SignupServiceTest {
     @MethodSource("registrationFailures")
     void registrationFailurePreservesVerificationForRetry(RuntimeException failure) {
         when(passwordEncoder.encode(INPUT.password())).thenReturn(PASSWORD_HASH);
-        when(signupPersistenceService.register(INPUT.email(), PASSWORD_HASH, INPUT.displayName()))
+        when(userRegistration.registerEmail(INPUT.email(), PASSWORD_HASH, INPUT.displayName()))
                 .thenThrow(failure);
 
         assertThatThrownBy(() -> service.signup(SESSION, INPUT)).isSameAs(failure);
@@ -95,17 +96,17 @@ class SignupServiceTest {
     @Test
     void verificationCleanupFailureDoesNotFailCommittedSignup() {
         when(passwordEncoder.encode(INPUT.password())).thenReturn(PASSWORD_HASH);
-        when(signupPersistenceService.register(INPUT.email(), PASSWORD_HASH, INPUT.displayName()))
+        when(userRegistration.registerEmail(INPUT.email(), PASSWORD_HASH, INPUT.displayName()))
                 .thenReturn(1L);
         doThrow(new DataAccessResourceFailureException("Redis unavailable"))
                 .when(verificationService).clearVerified(SESSION, INPUT.email());
 
         assertThatCode(() -> service.signup(SESSION, INPUT)).doesNotThrowAnyException();
 
-        var order = inOrder(signupPersistenceService, verificationService);
+        var order = inOrder(userRegistration, verificationService);
         order.verify(verificationService).requireVerified(SESSION, INPUT.email());
-        order.verify(signupPersistenceService)
-                .register(INPUT.email(), PASSWORD_HASH, INPUT.displayName());
+        order.verify(userRegistration)
+                .registerEmail(INPUT.email(), PASSWORD_HASH, INPUT.displayName());
         order.verify(verificationService).clearVerified(SESSION, INPUT.email());
         order.verifyNoMoreInteractions();
     }

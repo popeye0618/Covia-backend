@@ -1,0 +1,32 @@
+package com.covia.api.study.service;
+
+import com.covia.api.global.error.BizException;
+import com.covia.api.study.error.StudyErrorCode;
+import com.covia.api.study.repository.StudyMemberRepository;
+import com.covia.api.study.repository.StudyRepository;
+import com.covia.api.user.api.withdrawal.WithdrawalCallback;
+import com.covia.api.user.api.withdrawal.WithdrawalContext;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+
+@Component
+@RequiredArgsConstructor
+@Transactional(propagation = Propagation.MANDATORY)
+public class StudyWithdrawalCallback implements WithdrawalCallback {
+    private final StudyRepository studies;
+    private final StudyMemberRepository members;
+
+    @Override
+    public void validate(WithdrawalContext context) {
+        if (studies.existsByLeaderUserIdAndDeletedAtIsNull(context.userId())) {
+            throw new BizException(StudyErrorCode.LEADER_CANNOT_WITHDRAW);
+        }
+    }
+
+    @Override
+    public void execute(WithdrawalContext context) {
+        members.leaveActiveStudies(context.userId(), context.withdrawnAt());
+    }
+}

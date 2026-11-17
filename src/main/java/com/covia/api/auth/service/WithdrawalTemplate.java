@@ -5,7 +5,6 @@ import com.covia.api.auth.error.AuthErrorCode;
 import com.covia.api.auth.repository.WithdrawalSessionCleanupTasks;
 import com.covia.api.global.error.BizException;
 import com.covia.api.user.api.UserWithdrawal;
-import com.covia.api.user.api.withdrawal.OrganizationWorkspaceDecision;
 import com.covia.api.user.api.withdrawal.WithdrawalCallback;
 import com.covia.api.user.api.withdrawal.WithdrawalContext;
 import lombok.RequiredArgsConstructor;
@@ -32,10 +31,7 @@ public class WithdrawalTemplate {
             throw new BizException(AuthErrorCode.WITHDRAWAL_PASSWORD_MISMATCH);
         }
 
-        var decisions = request.organizationWorkspaces().stream()
-                .map(item -> new OrganizationWorkspaceDecision(item.workspaceId(), item.action(), item.newOwnerUserId()))
-                .toList();
-        var context = new WithdrawalContext(userId, LocalDateTime.now(), decisions);
+        var context = new WithdrawalContext(userId, LocalDateTime.now());
 
         // 모든 도메인의 검증을 마친 뒤 같은 트랜잭션에서 변경을 시작한다.
         callbacks.forEach(callback -> callback.validate(context));

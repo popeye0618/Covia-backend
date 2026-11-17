@@ -3,7 +3,7 @@ package com.covia.api.auth.service;
 import com.covia.api.auth.error.AuthErrorCode;
 import com.covia.api.auth.security.LoginUserDetails;
 import com.covia.api.global.error.BizException;
-import com.covia.api.user.api.UserWithdrawal;
+import com.covia.api.user.api.UserAccountAccess;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
@@ -19,14 +19,14 @@ import org.springframework.transaction.annotation.Transactional;
 @RequiredArgsConstructor
 public class LoginSessionIssuer {
 
-    private final UserWithdrawal users;
+    private final UserAccountAccess users;
     private final SessionAuthenticationStrategy sessionStrategy;
     private final SecurityContextRepository contexts;
 
     @Transactional
     public void issue(Authentication authentication, HttpServletRequest request, HttpServletResponse response) {
         LoginUserDetails principal = (LoginUserDetails) authentication.getPrincipal();
-        if (!users.isActiveForUpdate(principal.getUserId())) {
+        if (!users.lockAndCheckActive(principal.getUserId())) {
             throw new BizException(AuthErrorCode.LOGIN_NOT_ALLOWED);
         }
 

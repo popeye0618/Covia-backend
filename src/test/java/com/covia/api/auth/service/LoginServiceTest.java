@@ -12,7 +12,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
-import com.covia.api.user.api.UserWithdrawal;
+import com.covia.api.user.api.UserAccountAccess;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -56,7 +56,7 @@ class LoginServiceTest {
     private SecurityContextRepository contextRepository;
 
     @Mock
-    private UserWithdrawal users;
+    private UserAccountAccess users;
 
     private LoginService service;
 
@@ -77,7 +77,7 @@ class LoginServiceTest {
     @Test
     void successfulLoginAuthenticatesBeforeRotatingSessionAndPersistingANewContext() {
         var authenticated = authenticatedUser();
-        when(users.isActiveForUpdate(42L)).thenReturn(true);
+        when(users.lockAndCheckActive(42L)).thenReturn(true);
         var previousContext = SecurityContextHolder.getContext();
         when(authenticationManager.authenticate(any())).thenReturn(authenticated);
 
@@ -128,7 +128,7 @@ class LoginServiceTest {
     @Test
     void failedSessionStrategyDoesNotInstallOrPersistAuthentication() {
         var authenticated = authenticatedUser();
-        when(users.isActiveForUpdate(42L)).thenReturn(true);
+        when(users.lockAndCheckActive(42L)).thenReturn(true);
         var failure = new SessionAuthenticationException("Session rejected");
         when(authenticationManager.authenticate(any())).thenReturn(authenticated);
         doThrow(failure).when(sessionStrategy).onAuthentication(authenticated, request, response);
@@ -145,7 +145,7 @@ class LoginServiceTest {
         var authenticated = authenticatedUser();
         var session = request.getSession();
         when(authenticationManager.authenticate(any())).thenReturn(authenticated);
-        when(users.isActiveForUpdate(42L)).thenReturn(true);
+        when(users.lockAndCheckActive(42L)).thenReturn(true);
         doThrow(new IllegalStateException("Redis write failed"))
                 .when(contextRepository).saveContext(any(), same(request), same(response));
 

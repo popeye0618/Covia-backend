@@ -1,0 +1,39 @@
+package com.covia.api.study.controller;
+
+import com.covia.api.auth.security.LoginUserDetails;
+import com.covia.api.global.response.ApiResponse;
+import com.covia.api.global.response.CommonSuccessCode;
+import com.covia.api.study.dto.StudyCreateIn;
+import com.covia.api.study.dto.StudyOut;
+import com.covia.api.study.service.StudyService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+
+@RestController
+@RequiredArgsConstructor
+@RequestMapping("/api/studies")
+public class StudyController {
+    private final StudyService studies;
+
+    @PostMapping
+    public ResponseEntity<ApiResponse<StudyOut>> create(@AuthenticationPrincipal LoginUserDetails user,
+                                                        @Valid @RequestBody StudyCreateIn input) {
+        return ApiResponse.ok(CommonSuccessCode.CREATED, null, studies.create(user.getUserId(), input));
+    }
+
+    @GetMapping
+    public ResponseEntity<ApiResponse<List<StudyOut>>> list(@AuthenticationPrincipal LoginUserDetails user) {
+        return ApiResponse.ok(CommonSuccessCode.OK, null, studies.list(user.getUserId()));
+    }
+
+    @GetMapping("/{studyId:[0-9]+}")
+    public ResponseEntity<ApiResponse<StudyOut>> detail(@AuthenticationPrincipal LoginUserDetails user,
+                                                        @PathVariable Long studyId) {
+        return ApiResponse.ok(CommonSuccessCode.OK, null, studies.detail(user.getUserId(), studyId));
+    }
+}

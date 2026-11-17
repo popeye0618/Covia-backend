@@ -7,7 +7,7 @@ import com.covia.api.auth.security.SecurityConfig;
 import com.covia.api.auth.service.LoginService;
 import com.covia.api.auth.service.LoginSessionIssuer;
 import com.covia.api.global.error.GlobalExceptionHandler;
-import com.covia.api.user.api.UserWithdrawal;
+import com.covia.api.user.api.UserAccountAccess;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
@@ -27,9 +27,9 @@ public class AuthWebTestConfig {
 
     // 웹 계층 테스트는 계정 잠금만 대체한다. 실제 트랜잭션은 탈퇴 통합 테스트에서 검증한다.
     @Bean
-    UserWithdrawal users() {
-        UserWithdrawal users = mock(UserWithdrawal.class);
-        lenient().when(users.isActiveForUpdate(42L)).thenReturn(true);
+    UserAccountAccess users() {
+        UserAccountAccess users = mock(UserAccountAccess.class);
+        lenient().when(users.lockAndCheckActive(42L)).thenReturn(true);
         return users;
     }
 

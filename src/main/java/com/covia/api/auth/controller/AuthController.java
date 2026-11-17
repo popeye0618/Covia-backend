@@ -52,5 +52,4 @@ public class AuthController {
 
         return ApiResponse.ok(CommonSuccessCode.OK, null, data);
     }
-
 }

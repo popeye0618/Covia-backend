@@ -76,10 +76,4 @@ public class UserWithdrawalService implements UserWithdrawal {
         return user;
     }
 
-    @Override
-    public boolean isActiveForUpdate(Long userId) {
-        return userRepository.findByIdForUpdate(userId)
-                .map(user -> user.getStatus() == UserStatus.ACTIVE)
-                .orElse(false);
-    }
 }

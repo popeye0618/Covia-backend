@@ -1,0 +1,96 @@
+package com.covia.api.study;
+
+import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.FlywayException;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+@EnabledIfEnvironmentVariable(named = "COVIA_MIGRATION_TEST_URL", matches = ".+")
+class StudyMigrationIntegrationTest {
+    @Test
+    void migratesStudyDataAndRemovesLegacyArchiveColumns() {
+        var source = new DriverManagerDataSource(System.getenv("COVIA_MIGRATION_TEST_URL"),
+                System.getenv("DB_USERNAME"), System.getenv("DB_PASSWORD"));
+        var db = new JdbcTemplate(source);
+        assertThat(db.queryForObject("""
+                select count(*) from information_schema.tables where table_schema=database()
+                """, Integer.class)).as("migration fixture requires a dedicated empty database").isZero();
+
+        Flyway.configure().dataSource(source).target("3").load().migrate();
+        db.update("insert into users(id,display_name) values (1,'장'),(2,'참가자'),(3,'공간 회원'),(4,'늦은 가입'),(5,'강퇴')");
+        db.update("""
+                insert into workspaces(id,owner_user_id,name)
+                values (101,1,'운영 중'),(102,1,'다른 스터디'),(103,1,'삭제'),(104,3,'빈 공간')
+                """);
+        db.update("""
+                insert into workspace_members(workspace_id,user_id,joined_at)
+                select w.id,u.id,'2024-01-01' from workspaces w cross join users u
+                """);
+        db.update("""
+                insert into studies(id,workspace_id,created_by_user_id,title,purpose,create_request_id)
+                select id,id,1,name,'학습',uuid() from workspaces where id<>104
+                """);
+        db.update("""
+                insert into study_members(workspace_id,study_id,user_id,joined_at)
+                select s.workspace_id,s.id,u.id,'2024-02-01' from studies s cross join users u where u.id<>3
+                """);
+        db.update("""
+                insert into study_invites(workspace_id,study_id,issued_by_user_id,code_value,expires_at,used_at,used_by_user_id)
+                values(101,101,1,'consumed','2024-03-01','2024-02-28',2)
+                """);
+        db.update("update workspaces set deleted_at='2025-01-01' where id=103");
+        db.update("update workspace_members set member_status='REMOVED',left_at='2024-08-01' where user_id=5");
+
+        Flyway.configure().dataSource(source).target("7").load().migrate();
+        db.update("update studies set operation_mode='COLLABORATIVE',leader_user_id=null where id=101");
+        var cutover = Flyway.configure().dataSource(source).target("8").load();
+        assertThatThrownBy(cutover::migrate).isInstanceOf(FlywayException.class)
+                .hasStackTraceContaining("active study needs a confirmed active leader");
+        assertThat(db.queryForObject("""
+                select count(*) from information_schema.columns where table_schema=database() and column_name='archived_at'
+                """, Integer.class)).isZero();
+
+        // 운영자가 확인한 기존 활성 참가자를 지정하는 절차를 재현한다.
+        db.update("update studies set operation_mode='LEADER_LED',leader_user_id=1 where id=101");
+        cutover.repair();
+        cutover.migrate();
+        cutover.validate();
+
+        var removal = Flyway.configure().dataSource(source).load();
+        // Detect unexpected retired data before dropping columns that affect visibility.
+        db.update("update studies set archived_at='2025-01-01', retention_expires_at='2027-01-01' where id=102");
+        assertThatThrownBy(removal::migrate).isInstanceOf(FlywayException.class)
+                .hasStackTraceContaining("archived study data requires explicit disposition");
+        assertThat(db.queryForObject("select count(*) from studies", Integer.class)).isEqualTo(3);
+        db.update("update studies set archived_at=null, retention_expires_at=null where id=102");
+        removal.repair();
+        removal.migrate();
+        removal.validate();
+
+        assertThat(db.queryForList("select id from studies order by id", Long.class)).containsExactly(101L, 102L, 103L);
+        assertThat(db.queryForObject("select count(*) from study_members", Integer.class)).isEqualTo(12);
+        assertThat(db.queryForObject("select count(*) from studies where id=103 and deleted_at is not null", Integer.class)).isOne();
+        assertThat(db.queryForObject("select member_status from study_members where study_id=101 and user_id=5",
+                String.class)).isEqualTo("REMOVED");
+        assertThat(db.queryForObject("select count(*) from study_members where user_id=3", Integer.class)).isZero();
+        assertThat(db.queryForObject("select count(*) from study_action_permissions where allowed_scope='LEADER_ONLY'",
+                Integer.class)).isEqualTo(24);
+        assertThat(db.queryForObject("""
+                select count(*) from study_invites where study_id=101 and code_value='consumed'
+                    and used_by_user_id=2 and used_at='2024-02-28'
+                """, Integer.class)).isOne();
+        assertThat(db.queryForObject("""
+                select count(*) from information_schema.tables where table_schema=database()
+                    and table_name in ('workspaces','workspace_members')
+                """, Integer.class)).isZero();
+        assertThat(db.queryForObject("""
+                select count(*) from information_schema.columns where table_schema=database()
+                    and column_name in ('workspace_id','operation_mode','archived_at','retention_expires_at','archive_reader')
+                """, Integer.class)).isZero();
+    }
+}

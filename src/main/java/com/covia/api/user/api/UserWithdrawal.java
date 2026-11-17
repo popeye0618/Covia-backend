@@ -7,6 +7,4 @@ public interface UserWithdrawal {
     String lockActiveEmailPasswordHash(Long userId);
 
     void withdraw(Long userId, LocalDateTime withdrawnAt);
-
-    boolean isActiveForUpdate(Long userId);
 }

@@ -1,6 +1,7 @@
 package com.covia.api.auth.service;
 
 import com.covia.api.auth.dto.SignupIn;
+import com.covia.api.user.api.UserRegistration;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
@@ -12,7 +13,7 @@ import org.springframework.stereotype.Service;
 @RequiredArgsConstructor
 public class SignupService {
 
-    private final SignupPersistenceService signupPersistenceService;
+    private final UserRegistration userRegistration;
     private final PasswordEncoder passwordEncoder;
     private final SignupVerificationService signupVerificationService;
 
@@ -21,7 +22,7 @@ public class SignupService {
 
         String passwordHash = passwordEncoder.encode(signupIn.password());
 
-        Long userId = signupPersistenceService.register(
+        Long userId = userRegistration.registerEmail(
                 signupIn.email(),
                 passwordHash,
                 signupIn.displayName()
