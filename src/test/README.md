@@ -8,6 +8,8 @@
   USER/ADMIN 역할, 세션 조회, 로그인 시 세션 ID 및 CSRF 갱신, 로그아웃 후 접근 차단.
 - Redis 세션: 실제 쿠키로 인증 복원, 자격 증명 제거 후 직렬화, 6시간 TTL과 요청 시 갱신,
   세션 만료, 로그아웃 시 Redis 데이터 삭제와 쿠키 만료, 환경별 네임스페이스.
+- 게스트 로그인: 스터디 공개 ID와 이메일·비밀번호로 인증, 게스트 세션 복원,
+  회원 전용 API 및 다른 스터디 접근 차단, 삭제·강퇴 후 접근 거절과 세션 발급 경합.
 
 Java 25에서 서비스·API·메일 테스트만 실행:
 
@@ -20,7 +22,7 @@ API 테스트는 실제 컨트롤러, 입력 검증, 예외 처리기, `Security
 mock으로 대체하므로 MySQL, Redis, SMTP 환경 변수 없이 실행할 수 있다.
 기존 `BackendApplicationTests`는 이 명령의 실행 범위에 포함되지 않는다.
 
-전체 테스트는 전용 MySQL 데이터베이스와 Redis를 사용한다. 앱 부팅 시 Flyway가 V11까지 적용되어 기존 공간 테이블을 제거하고 이메일 초대 이력과 링크 토큰 해시 컬럼을 추가한다. `backend` 디렉터리에서 설정을 내보내고 `DB_URL`을 테스트 전용 데이터베이스로 지정한다.
+전체 테스트는 전용 MySQL 데이터베이스와 Redis를 사용한다. 앱 부팅 시 Flyway가 V13까지 적용되어 기존 공간 테이블을 제거하고 이메일 초대, 게스트 계정·멤버십, 스터디 공개 ID를 준비한다. `backend` 디렉터리에서 설정을 내보내고 `DB_URL`을 테스트 전용 데이터베이스로 지정한다.
 Spring Boot와 Gradle은 `.env.local`을 자동으로 읽지 않는다.
 
 ```sh
@@ -118,7 +120,7 @@ REDIS_SERVER=/absolute/path/to/redis-server ./gradlew redisIntegrationTest
 
 공유 코드는 로그인한 회원에게 최초 참여를 허용하는 수단이다. 만료 전 여러 회원이 사용할 수 있고,
 참여 후에는 코드 만료와 관계없이 DB의 활성 멤버십으로 접근한다. 기존 활성 멤버의 재요청은 같은 멤버십을 반환한다.
-탈퇴·강퇴 이력이 있는 멤버의 재참여는 현재 409로 거절한다. 게스트 참여는 지원하지 않으며,
+탈퇴·강퇴 이력이 있는 멤버의 재참여는 현재 409로 거절한다. 초대를 통한 게스트 최초 참여는 아직 지원하지 않으며,
 초대받은 비회원은 동일 이메일로 가입·로그인한 뒤 초대가 만료되기 전에 참여할 수 있다.
 
 이메일 초대는 발급·만료·취소·수락을 모두 DB 기준으로 처리하며 Redis 초대 키를 생성하거나 조회하지 않는다.
@@ -176,6 +178,51 @@ SMTP 발송만 mock으로 대체해 외부로 메일을 보내지 않는다. 검
 
 2026-11-17에 격리된 MySQL·Redis에서 초대·멤버·초대 목록 통합 테스트 30건을 포함한 기본 테스트 195건과
 Redis 통합 테스트 23건이 모두 통과했다. 실패·오류·생략은 없으며, 별도 빈 DB의 Flyway 이관 검증과 `bootJar` 빌드도 통과했다.
+
+## 게스트 로그인 API와 확인 순서
+
+먼저 Postman에 새 요청을 등록한다.
+
+| 항목 | 값 |
+|---|---|
+| Method / URL | `POST {{baseUrl}}/api/auth/guest/login` |
+| Headers | `Content-Type: application/json`, `X-CSRF-TOKEN: {{csrfToken}}` |
+| Body | `{"studyPublicId":"스터디의 32자리 publicId","email":"게스트 이메일","password":"게스트 비밀번호"}` |
+
+로그인 대상은 이미 저장된 `study_guests` 계정과 활성 `study_members`다. 아직 초대로 게스트를 생성하는 API는 없다.
+`GuestLoginApiIntegrationTest`는 검증용 계정·멤버십을 직접 만들고 각 테스트 후 정리한다.
+
+기존 `GET /api/auth/csrf`, `GET /api/auth/session`, `GET /api/studies/{studyId}`, `POST /api/auth/logout` 요청을 재사용한다.
+
+1. 기존 회원 세션이 있다면 CSRF 토큰을 받아 로그아웃한다.
+2. CSRF 토큰을 새로 받아 게스트 로그인한다. 성공하면 세션 ID가 바뀐다.
+3. 로그인 후 CSRF 토큰을 다시 받는다.
+4. 세션 조회의 `accountType=GUEST`, `authorities=[ROLE_GUEST]`를 확인한다.
+5. 자기 스터디 상세는 200, 다른 스터디 상세는 404인지 확인한다.
+6. 유효한 CSRF를 보내도 스터디 생성·수정 등 회원 전용 API는 403이다.
+7. 로그인된 상태에서 재로그인은 409, 로그아웃 후 세션 조회는 401이다.
+
+전용 DB·Redis 환경에서 통합 테스트를 실행한다.
+
+```sh
+./gradlew test --tests 'com.covia.api.auth.guest.GuestLoginApiIntegrationTest'
+```
+
+이 테스트는 실제 Redis 쿠키·인덱스·6시간 세션, 잘못된 자격 정보, 다른 스터디 접근,
+탈퇴·강퇴와 삭제 후 차단, 로그아웃, 발급 트랜잭션 요구, 삭제가 먼저 잠금을 잡은 경우의 발급 거절을 검증한다.
+`GuestAuthenticationProviderTest`와 `GuestLoginServiceTest`는 DB 없이 비밀번호 제거와 발급 실패 정리를 검증한다.
+
+흐름을 익힐 때는 통합 테스트의 `loginRotatesSessionPersistsGuestIndexAndRestrictsApiAndStudy`를 디버그 실행하고
+다음 세 곳에 중단점을 둔다.
+
+1. `GuestAuthenticationProvider.authenticate`: 비밀번호를 검사하고 `ROLE_GUEST`가 담긴 인증 결과를 만든다.
+2. `GuestLoginSessionIssuer.issue`: 활성 상태를 다시 확인하고 인증 결과를 세션에 저장한다.
+3. `StudyService.detailForGuest`: 세션의 게스트가 요청한 스터디의 활성 멤버인지 검사한다.
+
+첫 로그인 요청에서는 1·2가 실행된다. 이후 세션 쿠키를 가진 스터디 조회 요청에서는 비밀번호를 다시 확인하지 않고 3을 실행한다.
+`ROLE_GUEST`는 API 종류를 제한하고, `studyId`와 현재 멤버십은 접근 가능한 스터디를 제한한다.
+
+게스트 최초 참여, 회원 계정 연결, 실제 스터디 삭제 시 계정·세션 회수, 종료 시 읽기 전용 처리는 후속 범위다.
 
 ## DB 전환 검증
 
