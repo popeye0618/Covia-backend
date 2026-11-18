@@ -53,6 +53,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringJUnitWebConfig(SignupControllerTest.WebConfig.class)
 class SignupControllerTest {
 
+    @MockitoBean
+    private com.covia.api.auth.security.GuestAuthenticationProvider guestAuthenticationProvider;
+
+    @MockitoBean
+    private com.covia.api.study.api.login.GuestSessionAccess guestSessionAccess;
+
     private static final String SIGNUP = "/api/auth/signup";
     private static final String REQUEST_CODE = SIGNUP + "/email/code";
     private static final String VERIFY_CODE = SIGNUP + "/email/verify";
