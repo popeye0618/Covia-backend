@@ -79,4 +79,25 @@ public class StudyService {
         return members.findVisible(userId, studyId).stream()
                 .findFirst().map(StudyOut::from).orElseThrow(() -> new BizException(StudyErrorCode.STUDY_NOT_FOUND));
     }
+
+    public StudyOut detailForGuest(
+            Long guestId,
+            Long guestStudyId,
+            Long memberId,
+            Long requestedStudyId
+    ) {
+        if (!guestStudyId.equals(requestedStudyId)) {
+            throw new BizException(StudyErrorCode.STUDY_NOT_FOUND);
+        }
+
+        return members.findVisibleGuest(
+                        requestedStudyId,
+                        guestId,
+                        memberId
+                )
+                .map(StudyOut::from)
+                .orElseThrow(() ->
+                        new BizException(StudyErrorCode.STUDY_NOT_FOUND)
+                );
+    }
 }

@@ -32,6 +32,7 @@ public class SecurityConfig {
             "/api/auth/signup/email/code",
             "/api/auth/signup/email/verify",
             "/api/auth/login",
+            "/api/auth/guest/login",
             "/api/study-invites/preview",
             "/api/study-invites/email/preview"
     };
@@ -67,9 +68,21 @@ public class SecurityConfig {
                 )
 
                 .authorizeHttpRequests(authorize -> authorize
-                        .requestMatchers(HttpMethod.POST, PUBLIC_POST_PATHS).permitAll()
-                        .requestMatchers(HttpMethod.GET, PUBLIC_GET_PATHS).permitAll()
-                        .anyRequest().authenticated()
+                        .requestMatchers(HttpMethod.POST, PUBLIC_POST_PATHS)
+                        .permitAll()
+
+                        .requestMatchers(HttpMethod.GET, PUBLIC_GET_PATHS)
+                        .permitAll()
+
+                        .requestMatchers(
+                                HttpMethod.GET,
+                                "/api/auth/session",
+                                "/api/studies/{studyId:[0-9]+}"
+                        )
+                        .hasAnyRole("USER", "ADMIN", "GUEST")
+
+                        .anyRequest()
+                        .hasAnyRole("USER", "ADMIN")
                 )
                 .exceptionHandling(exception -> exception
                         .authenticationEntryPoint(
@@ -88,11 +101,14 @@ public class SecurityConfig {
     @Bean
     public AuthenticationManager authenticationManager(
             UserDetailsService userDetailsService,
-            PasswordEncoder passwordEncoder
+            PasswordEncoder passwordEncoder,
+            GuestAuthenticationProvider guestAuthenticationProvider
     ) {
         DaoAuthenticationProvider provider = new DaoAuthenticationProvider(userDetailsService);
+
         provider.setPasswordEncoder(passwordEncoder);
-        return new ProviderManager(provider);
+
+        return new ProviderManager(List.of(provider, guestAuthenticationProvider));
     }
 
     @Bean

@@ -14,6 +14,6 @@ public record StudyMemberOut(
     public StudyMemberOut(Long memberId, Long userId, String displayName, StudyRole memberRole,
                           LocalDateTime joinedAt, Long leaderUserId) {
         this(memberId, userId, displayName,
-                userId.equals(leaderUserId) ? StudyRole.LEADER : memberRole, joinedAt);
+                userId != null && userId.equals(leaderUserId) ? StudyRole.LEADER : memberRole, joinedAt);
     }
 }

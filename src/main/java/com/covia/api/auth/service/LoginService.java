@@ -21,6 +21,7 @@ public class LoginService {
     private final LoginSessionIssuer sessionIssuer;
 
     public void login(String email, String password, HttpServletRequest request, HttpServletResponse response) {
+        LoginGuard.requireLoggedOut();
         Authentication authentication = authenticate(email, password);
 
         try {

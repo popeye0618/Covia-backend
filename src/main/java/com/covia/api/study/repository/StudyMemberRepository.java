@@ -7,6 +7,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -57,4 +58,84 @@ public interface StudyMemberRepository extends JpaRepository<StudyMember, Long> 
     int leaveActiveStudies(Long userId, LocalDateTime withdrawnAt);
 
     Optional<StudyMember> findByStudy_IdAndUserId(Long studyId, Long userId);
+
+    Optional<StudyMember> findByStudy_IdAndGuestId(Long studyId, Long guestId);
+
+    @Modifying(flushAutomatically = true)
+    @Query("""
+            delete from StudyMember m
+            where m.study.id = :studyId
+              and m.guestId is not null
+            """)
+    int deleteGuestMembershipsByStudyId(
+            @Param("studyId") Long studyId
+    );
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+            select m
+            from StudyMember m
+            join fetch m.study s
+            where s.id = :studyId
+              and s.deletedAt is null
+              and m.id = :memberId
+              and m.guestId = :guestId
+              and m.memberStatus = ACTIVE
+              and exists (
+                  select g.id
+                  from StudyGuest g
+                  where g.id = m.guestId
+                    and g.studyId = s.id
+              )
+            """)
+    Optional<StudyMember> findActiveGuestForUpdate(
+            Long studyId,
+            Long guestId,
+            Long memberId
+    );
+
+    @Query("""
+            select count(m) > 0
+            from StudyMember m
+            join m.study s
+            where s.id = :studyId
+              and s.deletedAt is null
+              and m.id = :memberId
+              and m.guestId = :guestId
+              and m.memberStatus = ACTIVE
+              and exists (
+                  select g.id
+                  from StudyGuest g
+                  where g.id = m.guestId
+                    and g.studyId = s.id
+              )
+            """)
+    boolean existsActiveGuest(
+            Long studyId,
+            Long guestId,
+            Long memberId
+    );
+
+    @Query("""
+            select distinct m
+            from StudyMember m
+            join fetch m.study s
+            left join fetch s.permissions
+            where s.id = :studyId
+              and s.deletedAt is null
+              and m.id = :memberId
+              and m.guestId = :guestId
+              and m.memberStatus = ACTIVE
+              and exists (
+                  select g.id
+                  from StudyGuest g
+                  where g.id = m.guestId
+                    and g.studyId = s.id
+              )
+            """)
+    Optional<StudyMember> findVisibleGuest(
+            Long studyId,
+            Long guestId,
+            Long memberId
+    );
 }

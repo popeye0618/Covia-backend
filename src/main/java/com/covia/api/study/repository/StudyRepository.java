@@ -19,4 +19,12 @@ public interface StudyRepository extends JpaRepository<Study, Long> {
                 where s.id = :studyId and s.deletedAt is null
             """)
     Optional<Study> findAvailableForUpdate(Long studyId);
+
+    @Query("""
+            select s.id
+            from Study s
+            where s.publicId = :publicId
+              and s.deletedAt is null
+            """)
+    Optional<Long> findAvailableIdByPublicId(String publicId);
 }

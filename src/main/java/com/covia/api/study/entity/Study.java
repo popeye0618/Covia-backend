@@ -10,14 +10,19 @@ import lombok.NoArgsConstructor;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.Map;
+import java.util.UUID;
 
 @Entity
 @Table(name = "studies")
 @Getter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class Study {
+
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
+
+    @Column(nullable = false, updatable = false, length = 32, unique = true)
+    private String publicId;
 
     @Column(nullable = false, updatable = false)
     private Long createdByUserId;
@@ -43,6 +48,7 @@ public class Study {
 
     public Study(Long creatorId, String title, String purpose, String description,
                  Map<StudyAction, PermissionScope> overrides) {
+        this.publicId = UUID.randomUUID().toString().replace("-", "");
         this.createdByUserId = creatorId;
         this.leaderUserId = creatorId;
         this.title = title;

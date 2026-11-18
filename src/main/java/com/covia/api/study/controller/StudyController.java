@@ -1,6 +1,7 @@
 package com.covia.api.study.controller;
 
 import com.covia.api.auth.security.LoginUserDetails;
+import com.covia.api.auth.security.GuestPrincipal;
 import com.covia.api.global.response.ApiResponse;
 import com.covia.api.global.response.CommonSuccessCode;
 import com.covia.api.study.dto.StudyCreateIn;
@@ -35,9 +36,17 @@ public class StudyController {
     }
 
     @GetMapping("/{studyId:[0-9]+}")
-    public ResponseEntity<ApiResponse<StudyOut>> detail(@AuthenticationPrincipal LoginUserDetails user,
+    public ResponseEntity<ApiResponse<StudyOut>> detail(@AuthenticationPrincipal Object principal,
                                                         @PathVariable Long studyId) {
-        return ApiResponse.ok(CommonSuccessCode.OK, null, studies.detail(user.getUserId(), studyId));
+        StudyOut result;
+        if (principal instanceof LoginUserDetails user) {
+            result = studies.detail(user.getUserId(), studyId);
+        } else if (principal instanceof GuestPrincipal guest) {
+            result = studies.detailForGuest(guest.guestId(), guest.studyId(), guest.memberId(), studyId);
+        } else {
+            throw new IllegalStateException("지원하지 않는 인증 주체입니다.");
+        }
+        return ApiResponse.ok(CommonSuccessCode.OK, null, result);
     }
 
     @GetMapping("/{studyId:[0-9]+}/members")
