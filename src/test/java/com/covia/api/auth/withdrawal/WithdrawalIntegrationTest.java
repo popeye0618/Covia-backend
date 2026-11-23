@@ -136,6 +136,34 @@ class WithdrawalIntegrationTest {
     }
 
     @Test
+    void withdrawalSucceedsAfterEachLedStudyWasTransferredOrClosed() throws Exception {
+        long successor = register(UUID.randomUUID() + "@example.test");
+        long transferred = study(owner, successor);
+        long solo = studies.create(owner, new StudyCreateIn("단독 스터디", "학습", null, null)).id();
+        long joined = study(successor, owner);
+        Cookie browser = login();
+        studies.transferLeadership(owner, transferred, successor, 0);
+
+        withdraw(browser, PASSWORD).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("STUDY_ERR-003"));
+        for (long id : List.of(transferred, solo, joined)) {
+            assertThat(memberStatus(id, owner)).isEqualTo("ACTIVE");
+        }
+        assertThat(users.findById(owner).orElseThrow().getStatus().name()).isEqualTo("ACTIVE");
+        mvc.perform(get("/api/auth/session").cookie(browser)).andExpect(status().isOk());
+
+        var closedAt = studies.close(owner, solo, 0).closedAt();
+        withdraw(browser, PASSWORD).andExpect(status().isOk());
+        for (long id : List.of(transferred, solo, joined)) {
+            assertThat(memberStatus(id, owner)).isEqualTo("LEFT");
+        }
+        assertThat(studies.detail(successor, transferred).leaderUserId()).isEqualTo(successor);
+        assertThat(jdbc.queryForObject("select closed_at from studies where id=? and deleted_at is null",
+                java.time.LocalDateTime.class, solo)).isEqualTo(closedAt);
+        mvc.perform(get("/api/auth/session").cookie(browser)).andExpect(status().isUnauthorized());
+    }
+
+    @Test
     void rollsBackAccountAndMembershipIfCleanupTaskCannotBeRecorded() throws Exception {
         Cookie browser = login();
         long other = register(UUID.randomUUID() + "@example.test");

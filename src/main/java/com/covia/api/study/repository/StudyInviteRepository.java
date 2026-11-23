@@ -36,8 +36,8 @@ public interface StudyInviteRepository extends JpaRepository<StudyInvite, Long> 
                 i.createdAt, i.expiresAt)
             from StudyInvite i join Study s on s.id = i.studyId
                 join User sender on sender.id = i.issuedByUserId
-            where s.id = :studyId and s.deletedAt is null
-                and i.issuedByUserId = s.leaderUserId
+            where s.id = :studyId and s.deletedAt is null and s.closedAt is null
+                and i.issuedByUserId = s.leaderUserId and i.leaderVersion = s.leaderVersion
                 and i.recipientEmail is not null and i.usedAt is null and i.revokedAt is null
             order by i.createdAt desc, i.id desc
             """)
@@ -49,7 +49,8 @@ public interface StudyInviteRepository extends JpaRepository<StudyInvite, Long> 
                 i.createdAt, i.expiresAt)
             from StudyInvite i join Study s on s.id = i.studyId
                 join User sender on sender.id = i.issuedByUserId
-            where s.deletedAt is null and i.issuedByUserId = s.leaderUserId
+            where s.deletedAt is null and s.closedAt is null
+                and i.issuedByUserId = s.leaderUserId and i.leaderVersion = s.leaderVersion
                 and i.usedAt is null and i.revokedAt is null
                 and i.recipientEmail in (
                     select a.providerSubject from AuthIdentity a join a.user recipient
@@ -72,6 +73,9 @@ public interface StudyInviteRepository extends JpaRepository<StudyInvite, Long> 
     @Query("""
             update StudyInvite i set i.usedAt = :acceptedAt, i.usedByUserId = :userId
             where i.studyId = :studyId and i.usedAt is null and i.revokedAt is null
+                and exists (select s.id from Study s where s.id = i.studyId
+                    and s.closedAt is null and s.deletedAt is null
+                    and s.leaderUserId = i.issuedByUserId and s.leaderVersion = i.leaderVersion)
                 and i.recipientEmail in (
                     select a.providerSubject from AuthIdentity a join a.user recipient
                     where recipient.id = :userId and recipient.status = ACTIVE

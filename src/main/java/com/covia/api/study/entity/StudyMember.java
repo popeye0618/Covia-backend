@@ -1,6 +1,8 @@
 package com.covia.api.study.entity;
 
+import com.covia.api.global.error.BizException;
 import com.covia.api.study.enums.StudyRole;
+import com.covia.api.study.error.StudyErrorCode;
 import jakarta.persistence.*;
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -62,6 +64,25 @@ public class StudyMember {
         member.joinedAt = LocalDateTime.now();
 
         return member;
+    }
+
+    public void changeRole(StudyRole role) {
+        study.requireActive();
+        if (effectiveRole() == StudyRole.LEADER) {
+            throw new BizException(StudyErrorCode.LEADER_ROLE_FIXED);
+        }
+        if (role != StudyRole.OPERATOR && role != StudyRole.MEMBER) {
+            throw new IllegalArgumentException("멤버십에는 운영자 또는 스터디원 역할이 필요합니다.");
+        }
+        memberRole = role;
+    }
+
+    public void leave() {
+        if (study.getStatus() == Study.Status.ACTIVE && effectiveRole() == StudyRole.LEADER) {
+            throw new BizException(StudyErrorCode.LEADER_CANNOT_LEAVE);
+        }
+        memberStatus = Status.LEFT;
+        leftAt = LocalDateTime.now();
     }
 
     public StudyRole effectiveRole() {

@@ -22,7 +22,7 @@ API 테스트는 실제 컨트롤러, 입력 검증, 예외 처리기, `Security
 mock으로 대체하므로 MySQL, Redis, SMTP 환경 변수 없이 실행할 수 있다.
 기존 `BackendApplicationTests`는 이 명령의 실행 범위에 포함되지 않는다.
 
-전체 테스트는 전용 MySQL 데이터베이스와 Redis를 사용한다. 앱 부팅 시 Flyway가 V13까지 적용되어 기존 공간 테이블을 제거하고 이메일 초대, 게스트 계정·멤버십, 스터디 공개 ID를 준비한다. `backend` 디렉터리에서 설정을 내보내고 `DB_URL`을 테스트 전용 데이터베이스로 지정한다.
+전체 테스트는 전용 MySQL 데이터베이스와 Redis를 사용한다. 앱 부팅 시 Flyway가 V15까지 적용되어 스터디 권한, 회차, 준비 기록과 첨부 객체를 저장한다. `backend` 디렉터리에서 설정을 내보내고 `DB_URL`을 테스트 전용 데이터베이스로 지정한다.
 Spring Boot와 Gradle은 `.env.local`을 자동으로 읽지 않는다.
 
 ```sh
@@ -96,6 +96,49 @@ REDIS_SERVER=/absolute/path/to/redis-server ./gradlew redisIntegrationTest
 정보 수정 테스트는 생략한 필드 보존, 소개 지우기, 서로 다른 필드의 동시 수정, 입력 오류 시 변경 거절, 현재 장·운영자·스터디원·비멤버의 접근 차이를 검증한다.
 권한 설정 테스트는 부분 변경과 재시도, 다른 스터디의 설정 보존, 멤버 조회에 즉시 반영되는 허용 행동, 장 전용 권한, 입력 오류 시 전체 변경 거절, 동시 변경의 보존을 검증한다.
 
+### 운영자 지정·해제
+
+1. 스터디장으로 `GET /api/studies/{studyId}/members`를 호출해 대상 회원의 `userId`를 확인한다. 회차 생성 권한을 `LEADER_AND_OPERATORS`로 설정한다.
+2. 장의 세션 쿠키와 `X-CSRF-TOKEN`을 보내 `PATCH /api/studies/{studyId}/members/{userId}/role`에 `{"role":"OPERATOR"}`를 요청한다. 응답은 200이고 `data`는 멤버 목록과 같은 형식의 대상 회원 한 명이다.
+3. 대상자의 기존 세션으로 스터디 상세를 읽는다. `myRole`은 `OPERATOR`이고 `allowedActions`에 `CREATE_SESSION`이 있다. 장이 같은 경로에 `{"role":"MEMBER"}`를 보내면 다음 조회에서 역할이 `MEMBER`로 바뀌고 해당 행동이 빠진다. 같은 역할을 다시 보내도 200이다.
+
+유효한 CSRF를 보낸 미인증 요청은 401, 게스트와 CSRF 검증 실패는 403이다. 서비스는 현재 장을 먼저 확인한다. 장이 아닌 활성 멤버는 `403 / STUDY_ERR-005`, 스터디 접근 자격이 없는 요청자는 `404 / STUDY_ERR-001`을 받는다. 장이 지정한 대상이 같은 스터디의 활성 회원이 아니면 `404 / STUDY_ERR-006`, 장 자신을 지정·해제하면 `409 / STUDY_ERR-007`이다. 잘못된 본문은 `400 / COM_ERR-001`이다.
+
+권한, 입력 오류, 스터디 간 격리와 역할 변경·회원 탈퇴 경합은 [역할 통합 테스트](java/com/covia/api/study/StudyMemberRoleIntegrationTest.java)에서 검증한다. 초대로 참여한 회원이 같은 Redis 세션 쿠키로 지정·해제를 확인하는 시나리오는 [초대 통합 테스트](java/com/covia/api/study/StudyInviteApiIntegrationTest.java)에 있다.
+
+운영자 지정·해제 구현 당시인 2026-11-22에 기본 테스트 223건과 Redis 통합 테스트 23건이 통과했다.
+
+### 스터디장 승계·스터디 종료·나가기
+
+먼저 로그인 쿠키로 `GET /api/studies/{studyId}`에서 `leaderVersion`을 읽는다. 아래 변경 요청에는 현재 CSRF 토큰을 보낸다.
+
+| 요청 | 본문 예시 | 확인할 결과 |
+| --- | --- | --- |
+| `PATCH /api/studies/{studyId}/leader` | `{"newLeaderUserId":17,"expectedLeaderVersion":0}` | 대상은 같은 스터디의 활성 정회원이다. 응답의 장 ID는 17, 버전은 1, 요청자인 전임 장의 역할은 MEMBER다. 후임의 기존 세션에서는 LEADER다. |
+| `POST /api/studies/{studyId}/close` | `{"expectedLeaderVersion":1}` | 현재 장이 종료하면 상태는 CLOSED, 허용 행동은 빈 배열이다. 같은 버전으로 다시 요청하면 최초 `closedAt`을 반환한다. |
+| `DELETE /api/studies/{studyId}/members/me` | 없음 | 본인의 멤버십이 LEFT가 된다. 정회원은 다른 스터디와 로그인을 계속 이용한다. 게스트는 자기 스터디에서만 나갈 수 있으며 모든 기기의 게스트 세션을 회수한다. |
+| `POST /api/auth/withdrawal` | `{"password":"현재 비밀번호"}` | 운영 중인 스터디의 장인 곳이 남으면 `409 / STUDY_ERR-003`이다. 모두 정리하면 종료된 스터디의 멤버십까지 정리하고 계정을 탈퇴한다. |
+
+장 권한이 없는 활성 멤버의 승계·종료는 403, 접근할 수 없는 스터디·부적격 후임은 404다. 종료 후 쓰기는 `STUDY_ERR-008`, 현재 장의 오래된 버전은 `009`, 자기 승계는 `010`, 운영 중인 장의 나가기는 `011`로 모두 409다. 현재 임기 초대만 미리보기·수락·조회할 수 있다. A → B → A 순으로 승계해도 처음 A가 발급한 코드, 이메일 토큰, 목록 ID는 404다.
+
+**배포 순서** — V14를 적용하고 모든 API 인스턴스를 새 버전으로 전환한 뒤 `STUDY_LIFECYCLE_ENABLED=true`로 재시작해 세 경로를 연다. 전환 중에는 이 값을 `false`로 둔다. 로컬·테스트 프로필의 기본값은 `true`, 그 밖의 프로필은 `false`다. 기능을 잠시 내릴 때도 종료 상태·장 버전을 검사하는 바이너리를 유지한다. 기존 DB 초대와 버전 필드가 없는 Redis 코드는 버전 0으로 읽고 원래 만료 시각을 따른다.
+
+**회차 기능의 출시 조건** — 회차 시작과 스터디 전체 종료를 같은 스터디 행의 잠금으로 직렬화한다. 진행 중 회차가 있으면 전체 종료를 거절하고, 종료된 스터디에서는 새 회차를 시작할 수 없는지 검증한다.
+
+**2026-11-22 검증 결과** — 격리된 MySQL·Redis에서 기본 테스트 236건과 Redis 통합 테스트 23건, 총 259건이 실패·생략 없이 통과했다. 별도 빈 DB의 V13→V14 이관과 `bootJar`도 성공했다. 종료와 초대 수락, 승계와 후임의 계정 탈퇴가 겹치는 경우와 Redis 게스트 세션 회수 실패를 따로 재실행해 확인했다.
+
+## 첫 회차와 학습 준비
+
+V15 적용 후 모든 API 인스턴스가 진행 중 회차의 스터디 종료를 차단하는 버전인지 확인하고 `STUDY_SESSION_START_ENABLED=true`를 적용한다. local/test 프로필에서는 기본으로 열린다. 전체 종료 동작에는 기존 `STUDY_LIFECYCLE_ENABLED` 설정도 적용된다.
+
+정회원은 `/api/studies/{studyId}/sessions`에서 회차를 조회·생성한다. 생성 POST에는 UUID 형식의 `Idempotency-Key` 헤더와 제목·목표를 보낸다. 선택 필드인 `commonTasks`와 `personalTasks`까지 한 요청으로 저장할 수 있다. 동일 키와 본문은 기존 회차를 반환한다. 준비 화면의 변경·삭제는 조회한 항목의 버전을 사용한다. 충돌 응답을 받으면 다시 조회한다.
+
+파일 업로드에는 비공개 S3 버킷과 ClamAV의 clamd TCP 서비스가 필요하다. `STUDY_S3_BUCKET`, `AWS_REGION`, `STUDY_CLAM_HOST`, `STUDY_CLAM_PORT`를 설정한다. S3 호환 서버는 `STUDY_S3_ENDPOINT`도 설정한다. 백엔드의 AWS 자격 증명에 해당 버킷의 `study-materials/*` 객체 읽기·쓰기·삭제 권한을 준다. ClamAV의 스트림·파일 검사 한도는 20 MiB 이상으로 설정하고 서명 DB를 갱신한다. 버킷을 비공개로 유지하고 다운로드는 API를 통해 제공한다.
+
+회차와 첨부 경합은 [회차 통합 테스트](java/com/covia/api/studysession/StudySessionIntegrationTest.java)에서 검증한다. `COVIA_MIGRATION_TEST_URL`에 별도의 **빈 검증 DB**를 지정하면 V14의 스터디와 초대를 보존하는 V15 이관도 검증한다. 실제 로그인·파일 검사·다운로드의 브라우저 인수 절차는 [웹 실행 안내](../../../frontend/README.md)에 있다.
+
+2026-11-23에 격리된 MySQL 8과 Redis에서 기본 테스트 254건, Redis 통합 테스트 23건이 실패·생략 없이 통과했다. 최종 JAR와 웹 빌드를 연결한 Chrome 인수 테스트에서는 두 계정의 동시 편집, 발표 순서 변경, 준비 체크, SeaweedFS S3·ClamAV를 통한 첨부, 회차·스터디 종료와 탈퇴 직후 다운로드 차단을 확인했다.
+
 ## 스터디 초대·참여와 멤버 목록
 
 새 멤버 목록 API는 `GET /api/studies/{studyId}/members`다. 로그인 세션 쿠키를 보내며 요청 본문과 CSRF 헤더는 필요 없다.
@@ -134,7 +177,7 @@ REDIS_SERVER=/absolute/path/to/redis-server ./gradlew redisIntegrationTest
 응답 필드는 `id`, `studyId`, `studyTitle`, `inviterUserId`, `inviterDisplayName`, `recipientEmail`, `status`,
 `createdAt`, `expiresAt`이다. GET 요청에는 로그인 쿠키만 필요하다.
 
-참여 성공 시 같은 스터디·수신자의 모든 미수락 이메일 초대에 `used_at`·`used_by_user_id`를 기록하고,
+참여 성공 시 같은 스터디·수신자의 현재 임기에 발급된 미수락·미취소 이메일 초대에 `used_at`·`used_by_user_id`를 기록하고,
 보낸·받은 목록에서 제외한다. 공유 코드로 참여하거나 재발송한 초대 중 하나를 수락해도 동일하게 처리한다.
 멤버십 저장과 수락 기록은 같은 DB 트랜잭션으로 묶인다. 스터디에서 나간 뒤에도 이전 수락 초대가 다시 나타나지 않는다.
 이미 참여한 회원에게 새 이메일 초대를 보내면 409(`INVITE_ERR-007`)다.
@@ -222,11 +265,13 @@ Redis 통합 테스트 23건이 모두 통과했다. 실패·오류·생략은 �
 첫 로그인 요청에서는 1·2가 실행된다. 이후 세션 쿠키를 가진 스터디 조회 요청에서는 비밀번호를 다시 확인하지 않고 3을 실행한다.
 `ROLE_GUEST`는 API 종류를 제한하고, `studyId`와 현재 멤버십은 접근 가능한 스터디를 제한한다.
 
-게스트 최초 참여, 회원 계정 연결, 실제 스터디 삭제 시 계정·세션 회수, 종료 시 읽기 전용 처리는 후속 범위다.
+종료된 스터디에도 기존 활성 게스트는 로그인해 상세를 읽을 수 있다. 직접 나가면 DB의 LEFT 상태가 기존 세션의 열람과 다음 로그인을 차단한다. 게스트 최초 참여, 회원 계정 연결, 영구 삭제 시의 처리는 후속 범위다.
 
 ## DB 전환 검증
 
 `StudyMigrationIntegrationTest`는 `COVIA_MIGRATION_TEST_URL`에 별도의 **빈** MySQL DB를 지정한 경우에 실행한다. 인증은 `DB_USERNAME`·`DB_PASSWORD`를 공유한다. V3에 표본 데이터를 만들고 V7까지 올린 뒤, 장 미지정으로 인한 V8 중단, 명시적인 장 지정 후 재실행, V10까지 적용 후 행·접근권·초대 보존과 보관 전용 컬럼 제거를 검사한다. V10에서는 기존 초대의 수신 이메일이 null로 보존되고 같은 코드의 새 이력을 별도로 저장할 수 있는지도 검증한다. 이어 V11에서 기존 이메일 코드의 최신 행만 토큰 해시를 부여받고, 기존 만료 시각·이력이 유지되며 신규 초대는 원문 코드 없이 저장되는지 확인한다. 검증 후 스키마를 남기므로 새 검증에는 새 빈 DB를 지정한다.
+
+V13에서 V14로 올릴 때는 기존 미삭제 스터디의 운영 상태와 버전 0, 삭제된 스터디의 삭제 상태, 이메일 초대의 해시·만료·사용·취소 이력을 대조한다.
 
 ```sh
 COVIA_MIGRATION_TEST_URL='jdbc:mysql://127.0.0.1:3306/covia_migration_test' \

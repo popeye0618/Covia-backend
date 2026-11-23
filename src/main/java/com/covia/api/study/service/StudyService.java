@@ -1,6 +1,8 @@
 package com.covia.api.study.service;
 
 import com.covia.api.global.error.BizException;
+import com.covia.api.study.api.SessionStudyAccess;
+import com.covia.api.study.api.StudyActivity;
 import com.covia.api.study.dto.StudyCreateIn;
 import com.covia.api.study.dto.StudyMemberOut;
 import com.covia.api.study.dto.StudyOut;
@@ -10,22 +12,28 @@ import com.covia.api.study.entity.Study;
 import com.covia.api.study.entity.StudyMember;
 import com.covia.api.study.enums.StudyRole;
 import com.covia.api.study.error.StudyErrorCode;
+import com.covia.api.study.error.StudyInviteErrorCode;
 import com.covia.api.study.repository.StudyMemberRepository;
 import com.covia.api.study.repository.StudyRepository;
 import com.covia.api.user.api.UserAccountAccess;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Collection;
+import java.util.TreeSet;
 
 @Service
 @RequiredArgsConstructor
 @Transactional(readOnly = true)
-public class StudyService {
+public class StudyService implements SessionStudyAccess {
     private final StudyRepository studies;
     private final StudyMemberRepository members;
     private final UserAccountAccess accounts;
+    private final StudyActivity activity;
 
     @Transactional
     public StudyOut create(Long userId, StudyCreateIn input) {
@@ -63,16 +71,114 @@ public class StudyService {
         return StudyOut.from(member);
     }
 
-    private StudyMember requireLeaderForUpdate(Long userId, Long studyId) {
-        if (!accounts.lockAndCheckActive(userId)) {
+    @Transactional
+    public StudyMemberOut updateMemberRole(Long callerId, Long studyId, Long targetUserId, StudyRole role) {
+        var activeAccounts = accounts.lockActiveDisplayNames(List.of(callerId, targetUserId));
+        var leader = requireLeaderForUpdate(callerId, studyId, activeAccounts.containsKey(callerId));
+        leader.getStudy().requireActive();
+        var target = requireActiveTarget(studyId, targetUserId, activeAccounts);
+        target.changeRole(role);
+        return new StudyMemberOut(target.getId(), targetUserId, activeAccounts.get(targetUserId),
+                target.effectiveRole(), target.getJoinedAt());
+    }
+
+    @Transactional
+    public StudyOut transferLeadership(Long callerId, Long studyId, Long successorId, long expectedLeaderVersion) {
+        var activeAccounts = accounts.lockActiveDisplayNames(List.of(callerId, successorId));
+        var leader = requireLeaderForUpdate(callerId, studyId, activeAccounts.containsKey(callerId));
+        var study = leader.getStudy();
+        study.requireActive();
+        study.requireLeaderVersion(expectedLeaderVersion);
+        var successor = requireActiveTarget(studyId, successorId, activeAccounts);
+        study.transferLeadershipTo(successor.getUserId());
+        leader.changeRole(StudyRole.MEMBER);
+        return StudyOut.from(leader);
+    }
+
+    @Transactional
+    public StudyOut close(Long callerId, Long studyId, long expectedLeaderVersion) {
+        var leader = requireLeaderForUpdate(callerId, studyId);
+        leader.getStudy().requireLeaderVersion(expectedLeaderVersion);
+        activity.requireNoLiveSession(studyId);
+        leader.getStudy().close(expectedLeaderVersion);
+        return StudyOut.from(leader);
+    }
+
+    @Transactional
+    public void leave(Long userId, Long studyId) {
+        requireMemberForUpdate(userId, studyId, accounts.lockAndCheckActive(userId)).leave();
+    }
+
+    @Transactional
+    public void leaveAsGuest(Long guestId, Long guestStudyId, Long memberId, Long requestedStudyId) {
+        if (!guestStudyId.equals(requestedStudyId)) {
             throw new BizException(StudyErrorCode.STUDY_NOT_FOUND);
         }
-        var member = members.findActiveForUpdate(userId, studyId)
-                .orElseThrow(() -> new BizException(StudyErrorCode.STUDY_NOT_FOUND));
+        lockStudy(requestedStudyId);
+        members.findActiveGuestForUpdate(requestedStudyId, guestId, memberId)
+                .orElseThrow(() -> new BizException(StudyErrorCode.STUDY_NOT_FOUND)).leave();
+    }
+
+    private StudyMember requireActiveTarget(Long studyId, Long userId, Map<Long, String> activeAccounts) {
+        if (!activeAccounts.containsKey(userId)) {
+            throw new BizException(StudyErrorCode.ACTIVE_MEMBER_NOT_FOUND);
+        }
+        return members.findActiveForUpdate(userId, studyId)
+                .orElseThrow(() -> new BizException(StudyErrorCode.ACTIVE_MEMBER_NOT_FOUND));
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public StudyOut lockForSession(long userId, long studyId, Collection<Long> participants) {
+        var users = new TreeSet<>(participants);
+        users.add(userId);
+        var active = accounts.lockActiveDisplayNames(users);
+        var caller = requireMemberForUpdate(userId, studyId, active.containsKey(userId));
+        caller.getStudy().requireActive();
+        for (long participant : participants) {
+            if (participant != userId) {
+                requireActiveTarget(studyId, participant, active);
+            }
+        }
+        return StudyOut.from(caller);
+    }
+
+    private StudyMember requireLeaderForUpdate(Long userId, Long studyId) {
+        return requireLeaderForUpdate(userId, studyId, accounts.lockAndCheckActive(userId));
+    }
+
+    private StudyMember requireLeaderForUpdate(Long userId, Long studyId, boolean activeAccount) {
+        var member = requireMemberForUpdate(userId, studyId, activeAccount);
         if (member.effectiveRole() != StudyRole.LEADER) {
             throw new BizException(StudyErrorCode.LEADER_REQUIRED);
         }
         return member;
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Study lockForInvitation(Long userId, Long studyId) {
+        var member = requireMemberForUpdate(userId, studyId, accounts.lockAndCheckActive(userId));
+        if (member.effectiveRole() != StudyRole.LEADER) {
+            throw new BizException(StudyInviteErrorCode.INVITER_REQUIRED);
+        }
+        var study = member.getStudy();
+        study.requireActive();
+        return study;
+    }
+
+    private StudyMember requireMemberForUpdate(Long userId, Long studyId, boolean activeAccount) {
+        if (!activeAccount) {
+            throw new BizException(StudyErrorCode.STUDY_NOT_FOUND);
+        }
+        lockStudy(studyId);
+        return members.findActiveForUpdate(userId, studyId)
+                .orElseThrow(() -> new BizException(StudyErrorCode.STUDY_NOT_FOUND));
+    }
+
+    private void lockStudy(Long studyId) {
+        // 장과 종료 시각은 studies 행에서 판정한다. 항상 멤버십보다 먼저 잠근다.
+        studies.findAvailableForUpdate(studyId)
+                .orElseThrow(() -> new BizException(StudyErrorCode.STUDY_NOT_FOUND));
     }
 
     public StudyOut detail(Long userId, Long studyId) {

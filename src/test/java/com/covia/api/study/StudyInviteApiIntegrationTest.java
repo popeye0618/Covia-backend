@@ -7,6 +7,7 @@ import com.covia.api.global.util.InviteTokenGenerator;
 import com.covia.api.study.entity.StudyMember;
 import com.covia.api.study.repository.StudyInviteStore;
 import com.covia.api.study.repository.StudyMemberRepository;
+import com.covia.api.study.service.StudyService;
 import com.covia.api.user.api.UserRegistration;
 import com.covia.api.user.api.login.dto.LoginAccount;
 import jakarta.persistence.EntityManager;
@@ -43,9 +44,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
@@ -53,7 +56,9 @@ import java.util.regex.Pattern;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -66,17 +71,20 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest
+@SpringBootTest(properties = "app.study.lifecycle-enabled=true")
 class StudyInviteApiIntegrationTest {
 
     private static final String PASSWORD = "StudyTest123!";
     @Autowired WebApplicationContext context;
     @Autowired UserRegistration registration;
+    @Autowired StudyService studies;
     @Autowired PasswordEncoder encoder;
     @Autowired JdbcTemplate jdbc;
     @Autowired EntityManager entityManager;
@@ -152,6 +160,49 @@ class StudyInviteApiIntegrationTest {
     }
 
     @Test
+    void joinedMemberSeesAppointmentAndRemovalWithTheSameSessionCookie() throws Exception {
+        String code = issueCode();
+        join(first, code).andExpect(status().isOk());
+        mvc.perform(patch("/api/studies/{id}/permissions", studyId).with(user(principal(leader))).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"permissions\":{\"CREATE_SESSION\":\"LEADER_AND_OPERATORS\"}}"))
+                .andExpect(status().isOk());
+
+        var login = browserPost("/api/auth/login", browserCsrf(null), Map.of("email", first.email(), "password", PASSWORD))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        var browser = browserCsrf(login.getCookie("SESSION"));
+        try {
+            browserMvc.perform(get("/api/studies/{id}", studyId).cookie(browser.cookie()))
+                    .andExpect(jsonPath("$.data.myRole").value("MEMBER"))
+                    .andExpect(jsonPath("$.data.allowedActions", not(hasItem("CREATE_SESSION"))));
+            for (String role : List.of("OPERATOR", "MEMBER")) {
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    mvc.perform(patch("/api/studies/{id}/members/{userId}/role", studyId, first.id())
+                                    .with(user(principal(leader))).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                                    .content(json.writeValueAsString(Map.of("role", role))))
+                            .andExpect(status().isOk()).andExpect(jsonPath("$.data.role").value(role))
+                            .andExpect(jsonPath("$.data.userId").value(first.id()))
+                            .andExpect(jsonPath("$.data.memberId").isNumber())
+                            .andExpect(jsonPath("$.data.displayName").value("첫 번째 회원"))
+                            .andExpect(jsonPath("$.data.joinedAt").isString());
+                }
+                var detail = browserMvc.perform(get("/api/studies/{id}", studyId).cookie(browser.cookie()))
+                        .andExpect(status().isOk()).andExpect(jsonPath("$.data.myRole").value(role));
+                if ("OPERATOR".equals(role)) {
+                    detail.andExpect(jsonPath("$.data.allowedActions", hasItem("CREATE_SESSION")));
+                } else {
+                    detail.andExpect(jsonPath("$.data.allowedActions", not(hasItem("CREATE_SESSION"))));
+                }
+                browserMvc.perform(get("/api/studies/{id}/members", studyId).cookie(browser.cookie()))
+                        .andExpect(status().isOk()).andExpect(jsonPath("$.data[1].userId").value(first.id()))
+                        .andExpect(jsonPath("$.data[1].role").value(role));
+            }
+        } finally {
+            browserPost("/api/auth/logout", browser, Map.of()).andExpect(status().isOk());
+        }
+    }
+
+    @Test
     void emailInvitationBindsToTheRecipientInsteadOfTheSessionEmailClaim() throws Exception {
         String code = sendInvite("  " + first.email().toUpperCase(java.util.Locale.ROOT) + "  ");
         preview(code).andExpect(status().isOk()).andExpect(jsonPath("$.data.emailRestricted").value(true));
@@ -223,7 +274,7 @@ class StudyInviteApiIntegrationTest {
         join(first, code).andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("INVITE_ERR-001"));
 
         String stalePayload = issueCode();
-        var expired = new StudyInviteStore.InviteData(studyId, leader.id(), null, Instant.now().minusSeconds(1));
+        var expired = new StudyInviteStore.InviteData(studyId, leader.id(), null, Instant.now().minusSeconds(1), 0L);
         redis.opsForValue().set(key(stalePayload), json.writeValueAsString(expired), Duration.ofMinutes(1));
         join(first, stalePayload).andExpect(status().isNotFound());
 
@@ -571,7 +622,7 @@ class StudyInviteApiIntegrationTest {
     @Test
     void emailInvitesLast24HoursStoreOnlyAHashAndWorkWithoutTheRedisInviteStore() throws Exception {
         doThrow(new DataAccessResourceFailureException("invite Redis unavailable"))
-                .when(inviteStore).issue(anyLong(), anyLong());
+                .when(inviteStore).issue(anyLong(), anyLong(), anyLong());
         doThrow(new DataAccessResourceFailureException("invite Redis unavailable"))
                 .when(inviteStore).requireValid(anyString());
         String token = sendInvite(first.email());
@@ -655,7 +706,7 @@ class StudyInviteApiIntegrationTest {
         String legacy = "ABCD2345";
         codes.add(legacy);
         redis.opsForValue().set(key(legacy), json.writeValueAsString(new StudyInviteStore.InviteData(
-                studyId, leader.id(), first.email(), Instant.now().plusSeconds(3600))), Duration.ofHours(1));
+                studyId, leader.id(), first.email(), Instant.now().plusSeconds(3600), 0L)), Duration.ofHours(1));
         preview(legacy).andExpect(status().isNotFound());
         join(first, legacy).andExpect(status().isNotFound());
         write(first, "/api/study-invites/email/accept", tokenBody(legacy)).andExpect(status().isNotFound());
@@ -678,6 +729,146 @@ class StudyInviteApiIntegrationTest {
             write(first, "/api/study-invites/email/accept", body).andExpect(status().isBadRequest());
         }
         assertThat(memberCount()).isEqualTo(1);
+    }
+
+    @Test
+    void successionAndClosureAreVisibleWithBothOriginalSessionCookies() throws Exception {
+        join(first, issueCode()).andExpect(status().isOk());
+        long independent = createStudy(leader);
+        Browser former = loginBrowser(leader);
+        Browser successor = loginBrowser(first);
+        String path = "/api/studies/" + studyId;
+        try {
+            browserMvc.perform(patch(path + "/leader").cookie(former.cookie()).header("X-CSRF-TOKEN", former.csrfToken())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsString(Map.of("newLeaderUserId", first.id(), "expectedLeaderVersion", 0))))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.myRole").value("MEMBER"))
+                    .andExpect(jsonPath("$.data.leaderUserId").value(first.id()))
+                    .andExpect(jsonPath("$.data.leaderVersion").value(1));
+            browserMvc.perform(get(path).cookie(successor.cookie())).andExpect(jsonPath("$.data.myRole").value("LEADER"));
+            browserPost(path + "/close", former, Map.of("expectedLeaderVersion", 0)).andExpect(status().isForbidden());
+
+            var closed = browserPost(path + "/close", successor, Map.of("expectedLeaderVersion", 1))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("CLOSED"))
+                    .andExpect(jsonPath("$.data.allowedActions").isEmpty()).andReturn().getResponse();
+            String closedAt = json.readTree(closed.getContentAsByteArray()).at("/data/closedAt").asString();
+            browserPost(path + "/close", successor, Map.of("expectedLeaderVersion", 1)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.closedAt").value(closedAt));
+            browserMvc.perform(get("/api/studies").cookie(successor.cookie()))
+                    .andExpect(jsonPath("$.data[0].status").value("CLOSED"));
+            browserMvc.perform(get(path).cookie(former.cookie())).andExpect(jsonPath("$.data.closedAt").value(closedAt));
+            browserMvc.perform(get(path + "/members").cookie(former.cookie())).andExpect(jsonPath("$.data", hasSize(2)));
+
+            browserMvc.perform(delete(path + "/members/me").cookie(former.cookie())
+                    .header("X-CSRF-TOKEN", former.csrfToken())).andExpect(status().isOk());
+            browserMvc.perform(get(path).cookie(former.cookie())).andExpect(status().isNotFound());
+            browserMvc.perform(get("/api/studies/{id}", independent).cookie(former.cookie()))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("ACTIVE"))
+                    .andExpect(jsonPath("$.data.myRole").value("LEADER"));
+        } finally {
+            browserPost("/api/auth/logout", former, Map.of()).andExpect(status().isOk());
+            browserPost("/api/auth/logout", successor, Map.of()).andExpect(status().isOk());
+        }
+    }
+
+    @Test
+    void returningLeaderCannotReviveOrBulkAcceptInvitationsFromAnEarlierTerm() throws Exception {
+        String oldCode = issueCode();
+        // V13 Redis 값에는 버전 필드가 없다. 새 서버에서 원래 유효기간으로 참여할 수 있다.
+        assertThat(json.readTree(redis.opsForValue().get(key(oldCode))).has("leaderVersion")).isFalse();
+        join(first, oldCode).andExpect(status().isOk());
+        String oldToken = sendInvite(second.email());
+        long oldId = inviteId(oldToken);
+        transfer(leader, first, 0).andExpect(status().isOk());
+        transfer(first, leader, 1).andExpect(status().isOk()).andExpect(jsonPath("$.data.myRole").value("MEMBER"));
+        transfer(leader, first, 0).andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("STUDY_ERR-009"));
+        write(leader, "/api/studies/" + studyId + "/close", "{\"expectedLeaderVersion\":0}")
+                .andExpect(status().isConflict());
+
+        assertInvitesUnavailable(oldCode, oldToken, oldId);
+        String freshToken = sendInvite(second.email());
+        String freshCode = issueCode();
+        assertThat(json.readTree(redis.opsForValue().get(key(freshCode))).path("leaderVersion").asLong()).isEqualTo(2);
+        preview(freshToken).andExpect(status().isOk());
+        join(second, freshCode).andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("select used_at is null from study_invites where id=?", Boolean.class, oldId)).isTrue();
+        assertThat(jdbc.queryForObject("select used_by_user_id from study_invites where id=?", Long.class,
+                inviteId(freshToken))).isEqualTo(second.id());
+    }
+
+    @Test
+    void closingTheStudyBlocksIssuancePreviewJoinAndBothEmailAcceptancePaths() throws Exception {
+        String code = issueCode();
+        String token = sendInvite(second.email());
+        long id = inviteId(token);
+        write(leader, "/api/studies/" + studyId + "/close", "{\"expectedLeaderVersion\":0}").andExpect(status().isOk());
+
+        assertInvitesUnavailable(code, token, id);
+        write(leader, "/api/studies/" + studyId + "/invite-codes", "{}").andExpect(status().isConflict());
+        clearInvocations(emailSender);
+        write(leader, "/api/studies/" + studyId + "/email-invites", json.writeValueAsString(Map.of("email", second.email())))
+                .andExpect(status().isConflict());
+        verifyNoInteractions(emailSender);
+        assertThat(memberCount()).isOne();
+    }
+
+    @Test
+    void joinsWaitingForClosureCannotCreateMembersOrConsumeTheEmailInvite() throws Exception {
+        String code = issueCode();
+        String token = sendInvite(second.email());
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var attempts = new TransactionTemplate(transactions).execute(status -> {
+                studies.close(leader.id(), studyId, 0);
+                var started = new CountDownLatch(2);
+                var codeRequest = workers.submit(() -> {
+                    started.countDown();
+                    return join(first, code);
+                });
+                var emailRequest = workers.submit(() -> {
+                    started.countDown();
+                    return join(second, token);
+                });
+                await().atMost(Duration.ofSeconds(5)).until(() -> started.getCount() == 0);
+                var waiting = List.of(codeRequest, emailRequest);
+                for (var request : waiting) {
+                    assertThatThrownBy(() -> request.get(150, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                }
+                return waiting;
+            });
+            for (var request : attempts) {
+                request.get(10, TimeUnit.SECONDS).andExpect(status().isNotFound())
+                        .andExpect(jsonPath("$.code").value("INVITE_ERR-001"));
+            }
+        }
+        assertThat(memberCount()).isOne();
+        assertThat(jdbc.queryForObject("select used_at is null from study_invites where id=?", Boolean.class, inviteId(token))).isTrue();
+    }
+
+    private void assertInvitesUnavailable(String code, String token, long id) throws Exception {
+        read(leader, sentPath()).andExpect(status().isOk()).andExpect(jsonPath("$.data").isEmpty());
+        read(second, "/api/study-invites/received").andExpect(status().isOk()).andExpect(jsonPath("$.data").isEmpty());
+        for (String invite : List.of(code, token)) {
+            preview(invite).andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("INVITE_ERR-001"));
+            join(second, invite).andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("INVITE_ERR-001"));
+        }
+        write(second, "/api/study-invites/" + id + "/accept", "{}").andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("INVITE_ERR-001"));
+    }
+
+    private long inviteId(String token) {
+        return jdbc.queryForObject("select id from study_invites where token_hash=?", Long.class, InviteTokenGenerator.hash(token));
+    }
+
+    private ResultActions transfer(Account from, Account to, long version) throws Exception {
+        return mvc.perform(patch("/api/studies/{id}/leader", studyId).with(user(principal(from))).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(Map.of("newLeaderUserId", to.id(), "expectedLeaderVersion", version))));
+    }
+
+    private Browser loginBrowser(Account account) throws Exception {
+        var response = browserPost("/api/auth/login", browserCsrf(null), Map.of("email", account.email(), "password", PASSWORD))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        return browserCsrf(response.getCookie("SESSION"));
     }
 
     private String sentPath() {
@@ -795,7 +986,7 @@ class StudyInviteApiIntegrationTest {
         return new Browser(current != null ? current : existing, token);
     }
 
-    private ResultActions browserPost(String path, Browser browser, Map<String, String> body) throws Exception {
+    private ResultActions browserPost(String path, Browser browser, Map<String, ?> body) throws Exception {
         return browserMvc.perform(post(path).cookie(browser.cookie()).header("X-CSRF-TOKEN", browser.csrfToken())
                 .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(body)));
     }

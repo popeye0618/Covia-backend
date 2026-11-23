@@ -1,5 +1,6 @@
 package com.covia.api.study.dto;
 
+import com.covia.api.study.entity.Study;
 import com.covia.api.study.entity.StudyMember;
 import com.covia.api.study.enums.PermissionScope;
 import com.covia.api.study.enums.StudyAction;
@@ -20,18 +21,23 @@ public record StudyOut(
         StudyRole myRole,
         Map<StudyAction, PermissionScope> permissions,
         Set<StudyAction> allowedActions,
-        LocalDateTime createdAt
+        LocalDateTime createdAt,
+        Study.Status status,
+        LocalDateTime closedAt,
+        long leaderVersion
 ) {
     public static StudyOut from(StudyMember member) {
         var study = member.getStudy();
         var role = member.effectiveRole();
         var actions = EnumSet.noneOf(StudyAction.class);
 
-        study.getPermissions().forEach((action, scope) -> {
-            if (scope.allows(role)) {
-                actions.add(action);
-            }
-        });
+        if (study.getStatus() == Study.Status.ACTIVE) {
+            study.getPermissions().forEach((action, scope) -> {
+                if (scope.allows(role)) {
+                    actions.add(action);
+                }
+            });
+        }
 
         return new StudyOut(
                 study.getId(),
@@ -43,7 +49,10 @@ public record StudyOut(
                 role,
                 Map.copyOf(study.getPermissions()),
                 actions,
-                study.getCreatedAt()
+                study.getCreatedAt(),
+                study.getStatus(),
+                study.getClosedAt(),
+                study.getLeaderVersion()
         );
     }
 }

@@ -22,6 +22,8 @@ public class StudyInvite {
     private Long studyId;
     @Column(nullable = false, updatable = false)
     private Long issuedByUserId;
+    @Column(nullable = false, updatable = false)
+    private long leaderVersion;
     @Column(updatable = false, length = 64)
     private String codeValue;
     @Column(updatable = false, length = 64)
@@ -36,10 +38,11 @@ public class StudyInvite {
     private Long usedByUserId;
     private Instant revokedAt;
 
-    public StudyInvite(Long studyId, Long issuedByUserId, String recipientEmail,
+    public StudyInvite(Long studyId, Long issuedByUserId, long leaderVersion, String recipientEmail,
                        String tokenHash, Instant createdAt, Instant expiresAt) {
         this.studyId = studyId;
         this.issuedByUserId = issuedByUserId;
+        this.leaderVersion = leaderVersion;
         this.tokenHash = tokenHash;
         this.recipientEmail = recipientEmail;
         this.createdAt = createdAt.truncatedTo(ChronoUnit.MICROS);

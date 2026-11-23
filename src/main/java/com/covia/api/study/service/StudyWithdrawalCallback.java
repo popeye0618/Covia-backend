@@ -20,7 +20,7 @@ public class StudyWithdrawalCallback implements WithdrawalCallback {
 
     @Override
     public void validate(WithdrawalContext context) {
-        if (studies.existsByLeaderUserIdAndDeletedAtIsNull(context.userId())) {
+        if (studies.findFirstByLeaderUserIdAndClosedAtIsNullAndDeletedAtIsNullOrderById(context.userId()).isPresent()) {
             throw new BizException(StudyErrorCode.LEADER_CANNOT_WITHDRAW);
         }
     }

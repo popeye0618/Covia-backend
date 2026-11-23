@@ -106,7 +106,7 @@ class StudyMigrationIntegrationTest {
                 values(101,1,'ABCD2345','old@example.test','2026-01-01'),
                       (101,1,'ABCD2345','new@example.test','2027-01-01')
                 """);
-        var emailTokens = Flyway.configure().dataSource(source).load();
+        var emailTokens = Flyway.configure().dataSource(source).target("13").load();
         emailTokens.migrate();
         emailTokens.validate();
         assertThat(db.queryForObject("select token_hash from study_invites where recipient_email='old@example.test'", String.class)).isNull();
@@ -119,5 +119,25 @@ class StudyMigrationIntegrationTest {
                 values(101,1,?,'fresh@example.test','2027-01-01')
                 """, InviteTokenGenerator.hash("new-token"));
         assertThat(db.queryForObject("select code_value from study_invites where recipient_email='fresh@example.test'", String.class)).isNull();
+
+        var before = db.queryForList("select id, token_hash, expires_at, used_at, revoked_at from study_invites order by id");
+        var lifecycle = Flyway.configure().dataSource(source).target("14").load();
+        lifecycle.migrate();
+        lifecycle.validate();
+        assertThat(db.queryForList("select id, token_hash, expires_at, used_at, revoked_at from study_invites order by id"))
+                .isEqualTo(before);
+        assertThat(db.queryForObject("select count(*) from study_invites where leader_version=0", Integer.class))
+                .isEqualTo(before.size());
+        assertThat(db.queryForList("select id from studies where closed_at is null and deleted_at is null and leader_version=0 order by id",
+                Long.class)).containsExactly(101L, 102L);
+        assertThat(db.queryForObject("select count(*) from studies where id=103 and deleted_at is not null", Integer.class)).isOne();
+
+        db.update("update studies set closed_at='2026-11-01', leader_version=2 where id=101");
+        var studyRows = db.queryForList("select id, leader_user_id, leader_version, closed_at from studies order by id");
+        var sessions = Flyway.configure().dataSource(source).target("15").load();
+        sessions.migrate();
+        sessions.validate();
+        assertThat(db.queryForList("select id, leader_user_id, leader_version, closed_at from studies order by id")).isEqualTo(studyRows);
+        assertThat(db.queryForObject("select count(*) from study_sessions", Integer.class)).isZero();
     }
 }

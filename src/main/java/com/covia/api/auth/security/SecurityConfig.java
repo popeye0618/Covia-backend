@@ -81,6 +81,9 @@ public class SecurityConfig {
                         )
                         .hasAnyRole("USER", "ADMIN", "GUEST")
 
+                        .requestMatchers(HttpMethod.DELETE, "/api/studies/{studyId:[0-9]+}/members/me")
+                        .hasAnyRole("USER", "ADMIN", "GUEST")
+
                         .anyRequest()
                         .hasAnyRole("USER", "ADMIN")
                 )

@@ -41,7 +41,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest
+@SpringBootTest(properties = "app.study.lifecycle-enabled=false")
 class StudyApiIntegrationTest {
     @Autowired WebApplicationContext context;
     @Autowired UserRegistration registration;
@@ -380,6 +380,20 @@ class StudyApiIntegrationTest {
         read(leader, "/api/studies/" + id).andExpect(jsonPath("$.data.permissions.CREATE_SESSION").value("LEADER_ONLY"))
                 .andExpect(jsonPath("$.data.permissions.SET_COMMON_TASK").value("LEADER_ONLY"))
                 .andExpect(jsonPath("$.data.permissions.EDIT_SESSION").value("ALL_MEMBERS"));
+    }
+
+    @Test
+    void disabledLifecycleRoutesStillEnforceClosureOnExistingApis() throws Exception {
+        long id = createId("{}");
+        mvc.perform(post("/api/studies/{id}/close", id).with(user(principal(leader))).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"expectedLeaderVersion\":0}"))
+                .andExpect(status().isNotFound());
+        // 같은 DB를 사용하는 다른 서버에서 종료한 경우다.
+        jdbc.update("update studies set closed_at=now(6) where id=?", id);
+        read(leader, "/api/studies/" + id).andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("CLOSED"));
+        update(leader, id, "{\"title\":\"변경\"}").andExpect(status().isConflict());
+        updatePermissions(leader, id, "{\"permissions\":{\"CREATE_SESSION\":\"ALL_MEMBERS\"}}")
+                .andExpect(status().isConflict());
     }
 
     private ResultActions updatePermissions(long userId, long id, String body) throws Exception {

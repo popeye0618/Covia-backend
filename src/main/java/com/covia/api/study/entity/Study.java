@@ -1,7 +1,9 @@
 package com.covia.api.study.entity;
 
+import com.covia.api.global.error.BizException;
 import com.covia.api.study.enums.PermissionScope;
 import com.covia.api.study.enums.StudyAction;
+import com.covia.api.study.error.StudyErrorCode;
 import jakarta.persistence.*;
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -17,6 +19,7 @@ import java.util.UUID;
 @Getter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class Study {
+    public enum Status { ACTIVE, CLOSED }
 
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
@@ -27,6 +30,8 @@ public class Study {
     @Column(nullable = false, updatable = false)
     private Long createdByUserId;
     private Long leaderUserId;
+    @Column(nullable = false)
+    private long leaderVersion;
 
     @Column(nullable = false, length = 120)
     private String title;
@@ -36,6 +41,7 @@ public class Study {
     private String description;
 
     private LocalDateTime createdAt;
+    private LocalDateTime closedAt;
     private LocalDateTime deletedAt;
 
     @ElementCollection
@@ -59,6 +65,7 @@ public class Study {
     }
 
     public void updateDetails(String title, String purpose, String description, boolean descriptionProvided) {
+        requireActive();
         if (title != null) {
             this.title = title;
         }
@@ -71,7 +78,44 @@ public class Study {
     }
 
     public void updatePermissions(Map<StudyAction, PermissionScope> changes) {
+        requireActive();
         StudyAction.validatePermissions(changes);
         permissions.putAll(changes);
+    }
+
+    public Status getStatus() {
+        return closedAt == null ? Status.ACTIVE : Status.CLOSED;
+    }
+
+    public void requireActive() {
+        if (closedAt != null) {
+            throw new BizException(StudyErrorCode.STUDY_CLOSED);
+        }
+    }
+
+    public void transferLeadershipTo(Long successorId) {
+        requireActive();
+        if (leaderUserId.equals(successorId)) {
+            throw new BizException(StudyErrorCode.SELF_TRANSFER);
+        }
+        leaderUserId = successorId;
+        leaderVersion++;
+    }
+
+    public void close(long expectedLeaderVersion) {
+        requireLeaderVersion(expectedLeaderVersion);
+        if (closedAt == null) {
+            closedAt = LocalDateTime.now().truncatedTo(ChronoUnit.MICROS);
+        }
+    }
+
+    public void requireLeaderVersion(long expectedLeaderVersion) {
+        if (leaderVersion != expectedLeaderVersion) {
+            throw new BizException(StudyErrorCode.LEADER_VERSION_CONFLICT);
+        }
+    }
+
+    public boolean acceptsInvite(Long issuerId, long issuedVersion) {
+        return deletedAt == null && closedAt == null && leaderUserId.equals(issuerId) && leaderVersion == issuedVersion;
     }
 }

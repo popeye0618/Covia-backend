@@ -9,7 +9,8 @@ import org.springframework.data.jpa.repository.Query;
 import java.util.Optional;
 
 public interface StudyRepository extends JpaRepository<Study, Long> {
-    boolean existsByLeaderUserIdAndDeletedAtIsNull(Long userId);
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    Optional<Study> findFirstByLeaderUserIdAndClosedAtIsNullAndDeletedAtIsNullOrderById(Long userId);
 
     Optional<Study> findByIdAndDeletedAtIsNull(Long studyId);
 

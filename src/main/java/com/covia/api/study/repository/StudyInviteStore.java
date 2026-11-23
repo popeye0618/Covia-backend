@@ -3,6 +3,7 @@ package com.covia.api.study.repository;
 import com.covia.api.global.error.BizException;
 import com.covia.api.global.util.InviteCodeGenerator;
 import com.covia.api.study.error.StudyInviteErrorCode;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Repository;
@@ -31,7 +32,7 @@ public class StudyInviteStore {
         this.namespace = namespace;
     }
 
-    public IssuedInvite issue(Long studyId, Long issuedByUserId) {
+    public IssuedInvite issue(Long studyId, Long issuedByUserId, long leaderVersion) {
         for (int attempt = 0; attempt < MAX_GENERATION_ATTEMPTS; attempt++) {
             String code = InviteCodeGenerator.generate();
 
@@ -39,7 +40,8 @@ public class StudyInviteStore {
                     studyId,
                     issuedByUserId,
                     null,
-                    Instant.now().plus(CODE_TTL)
+                    Instant.now().plus(CODE_TTL),
+                    leaderVersion
             );
 
             Boolean saved = redis.opsForValue().setIfAbsent(
@@ -84,8 +86,15 @@ public class StudyInviteStore {
             Long studyId,
             Long issuedByUserId,
             String recipientEmail,
-            Instant expiresAt
+            Instant expiresAt,
+            @JsonInclude(JsonInclude.Include.NON_DEFAULT) Long leaderVersion
     ) {
+        public InviteData {
+            // 기존 Redis 코드에는 버전이 없다. 최초 승계 전의 임기로 읽는다.
+            if (leaderVersion == null) {
+                leaderVersion = 0L;
+            }
+        }
     }
 
     public record IssuedInvite(

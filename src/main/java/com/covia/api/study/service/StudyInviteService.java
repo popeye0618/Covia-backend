@@ -59,9 +59,10 @@ public class StudyInviteService {
     @Value("${app.study-invite.page-url}")
     private String invitePageUrl;
 
+    @Transactional
     public StudyInviteCodeOut createCode(Long userId, Long studyId) {
-        requireInviter(userId, studyId);
-        var issued = studyInviteStore.issue(studyId, userId);
+        var study = studyService.lockForInvitation(userId, studyId);
+        var issued = studyInviteStore.issue(studyId, userId, study.getLeaderVersion());
         return new StudyInviteCodeOut(issued.code(), studyId, issued.data().expiresAt());
     }
 
@@ -96,24 +97,15 @@ public class StudyInviteService {
 
     @Transactional(readOnly = true)
     public List<StudyInviteOut> sent(Long userId, Long studyId) {
-        requireInviter(userId, studyId);
+        if (studyService.detail(userId, studyId).myRole() != StudyRole.LEADER) {
+            throw new BizException(StudyInviteErrorCode.INVITER_REQUIRED);
+        }
         return inviteRepository.findSent(studyId);
     }
 
     @Transactional(readOnly = true)
     public List<StudyInviteOut> received(Long userId) {
         return inviteRepository.findReceived(userId);
-    }
-
-    private StudyOut requireInviter(Long userId, Long studyId) {
-        // 기존 detail()이 활성 계정과 활성 멤버십을 확인한다.
-        StudyOut study = studyService.detail(userId, studyId);
-
-        if (study.myRole() != StudyRole.LEADER) {
-            throw new BizException(StudyInviteErrorCode.INVITER_REQUIRED);
-        }
-
-        return study;
     }
 
     @Transactional(readOnly = true)
@@ -196,7 +188,7 @@ public class StudyInviteService {
 
     private void requireValidEmail(StudyInvite invite, Study study) {
         if (invite.getRevokedAt() != null || !invite.getExpiresAt().isAfter(Instant.now())
-                || !invite.getIssuedByUserId().equals(study.getLeaderUserId())) {
+                || !study.acceptsInvite(invite.getIssuedByUserId(), invite.getLeaderVersion())) {
             throw new BizException(StudyInviteErrorCode.INVALID_INVITE);
         }
     }
@@ -232,12 +224,8 @@ public class StudyInviteService {
     }
 
     private void requireValidForStudy(StudyInviteStore.InviteData invite, Study study) {
-        boolean expired = !invite.expiresAt().isAfter(Instant.now());
-
-        // 장이 변경되면 이전 장이 발급한 초대는 사용할 수 없도록 한다.
-        boolean issuerChanged = !invite.issuedByUserId().equals(study.getLeaderUserId());
-
-        if (expired || issuerChanged) {
+        if (!invite.expiresAt().isAfter(Instant.now())
+                || !study.acceptsInvite(invite.issuedByUserId(), invite.leaderVersion())) {
             throw new BizException(StudyInviteErrorCode.INVALID_INVITE);
         }
     }

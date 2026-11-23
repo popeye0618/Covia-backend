@@ -22,6 +22,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -31,6 +32,7 @@ import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
 import org.springframework.session.data.redis.RedisIndexedSessionRepository;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -44,16 +46,19 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.*;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doThrow;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest
+@SpringBootTest(properties = "app.study.lifecycle-enabled=true")
 class GuestLoginApiIntegrationTest {
     @Autowired WebApplicationContext context;
     @Autowired UserRegistration registration;
@@ -65,7 +70,7 @@ class GuestLoginApiIntegrationTest {
     @Autowired AuthenticationManager manager;
     @Autowired GuestLoginSessionIssuer issuer;
     @Autowired GuestSessionAccess guestAccess;
-    @Autowired RedisIndexedSessionRepository sessions;
+    @MockitoSpyBean RedisIndexedSessionRepository sessions;
     @Autowired JdbcTemplate jdbc;
     @Autowired PlatformTransactionManager transactions;
     @Autowired JsonMapper json;
@@ -223,6 +228,58 @@ class GuestLoginApiIntegrationTest {
         } finally {
             release.countDown(); executor.shutdownNow(); executor.awaitTermination(5,TimeUnit.SECONDS);
         }
+    }
+
+    @Test
+    void closedStudyAllowsGuestLoginAndLeavingRevokesBothDevices() throws Exception {
+        Browser phone = loginGuest();
+        studyService.close(leader, studyId, 0);
+        Browser laptop = loginGuest();
+        String path = "/api/studies/" + studyId;
+        for (Browser device : List.of(phone, laptop)) {
+            mvc.perform(get(path).cookie(device.cookie())).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.status").value("CLOSED")).andExpect(jsonPath("$.data.allowedActions").isEmpty());
+        }
+        mvc.perform(delete("/api/studies/{id}/members/me", otherStudyId).cookie(phone.cookie())
+                .header("X-CSRF-TOKEN", phone.token())).andExpect(status().isNotFound());
+        mvc.perform(post(path + "/close").cookie(phone.cookie()).header("X-CSRF-TOKEN", phone.token())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"expectedLeaderVersion\":0}")).andExpect(status().isForbidden());
+        mvc.perform(patch(path + "/leader").cookie(phone.cookie()).header("X-CSRF-TOKEN", phone.token())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"newLeaderUserId\":1,\"expectedLeaderVersion\":0}")).andExpect(status().isForbidden());
+        mvc.perform(delete(path + "/members/me").cookie(phone.cookie())).andExpect(status().isForbidden());
+        assertThat(sessions.findByPrincipalName("guest:" + guestId)).hasSize(2);
+
+        mvc.perform(delete(path + "/members/me").cookie(phone.cookie()).header("X-CSRF-TOKEN", phone.token()))
+                .andExpect(status().isOk());
+        assertThat(sessions.findByPrincipalName("guest:" + guestId)).isEmpty();
+        for (Browser device : List.of(phone, laptop)) {
+            mvc.perform(get(path).cookie(device.cookie())).andExpect(status().isUnauthorized());
+            mvc.perform(get("/api/auth/session").cookie(device.cookie())).andExpect(status().isUnauthorized());
+        }
+        login(csrf(null), publicId, email, password).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void leftGuestCannotReadFromSurvivingCookieWhenRedisIndexCleanupFails() throws Exception {
+        Browser phone = loginGuest();
+        Browser laptop = loginGuest();
+        String index = "guest:" + guestId;
+        doThrow(new DataAccessResourceFailureException("cleanup unavailable")).when(sessions).findByPrincipalName(index);
+        try {
+            mvc.perform(delete("/api/studies/{id}/members/me", studyId).cookie(phone.cookie())
+                    .header("X-CSRF-TOKEN", phone.token())).andExpect(status().isOk());
+        } finally {
+            doCallRealMethod().when(sessions).findByPrincipalName(index);
+        }
+        assertThat(sessions.findByPrincipalName(index)).hasSize(1);
+        mvc.perform(get("/api/studies/{id}", studyId).cookie(laptop.cookie())).andExpect(status().isNotFound());
+        mvc.perform(get("/api/auth/session").cookie(laptop.cookie())).andExpect(status().isUnauthorized());
+        assertThat(sessions.findByPrincipalName(index)).isEmpty();
+    }
+
+    private Browser loginGuest() throws Exception {
+        var response = login(csrf(null), publicId, email, password).andExpect(status().isOk()).andReturn().getResponse();
+        return csrf(response.getCookie("SESSION"));
     }
 
     private Browser csrf(Cookie existing) throws Exception {
