@@ -78,6 +78,8 @@ class MergeTest(unittest.TestCase):
         self.assertEqual("머지 완료", self.execute())
         call = next(c for c in self.calls if c[:2] == ("pr", "merge"))
         self.assertEqual("7", call[2])
+        self.assertIn("--rebase", call)
+        self.assertNotIn("--delete-branch", call)
         self.assertEqual(SHA, call[call.index("--match-head-commit") + 1])
 
     def test_never_merges_without_both_results(self):
@@ -91,6 +93,9 @@ class MergeTest(unittest.TestCase):
         self.assertFalse(self.merged())
         self.execute(runs=[(8, "success")])
         self.assertFalse(self.merged())
+        for latest in ("failure", None):
+            self.execute(runs=[(7, latest), (7, "success")])
+            self.assertFalse(self.merged(), latest)
         self.execute(runs=[(8, "cancelled"), (7, "success"), (7, "failure")])
         self.assertTrue(self.merged())
 
