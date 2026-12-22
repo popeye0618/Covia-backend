@@ -124,7 +124,12 @@ public class StudySessionRepository implements StudyActivity {
         db.sql("""
                 update study_sessions set title=?,goal=?,description=?,scheduled_at=?,recording=?,version=version+1 where id=?
                 """).params(in.title().strip(), in.goal().strip(), in.description(), in.scheduledAt(), in.recording().name(), session).update();
-        db.sql("delete from session_presentations where session_id=?").param(session).update();
+        // 회차 단위로 지우면 행이 없는 구간까지 잠겨, 동시에 저장하는 다른 회차와 교착될 수 있다.
+        var positions = db.sql("select position_no from session_presentations where session_id=?")
+                .param(session).query(Integer.class).list();
+        for (int saved : positions) {
+            db.sql("delete from session_presentations where session_id=? and position_no=?").params(session, saved).update();
+        }
         int position = 0;
         for (var item : in.presentations()) {
             db.sql("insert into session_presentations(session_id,position_no,presenter_id,topic) values (?,?,?,?)")
