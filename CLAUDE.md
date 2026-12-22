@@ -20,6 +20,7 @@
 - 응답은 `ResponseEntity<ApiResponse<T>>`. 실패를 HTTP 200으로 감싸지 않는다.
 - 업무 거절은 `BizException`과 도메인별 `ErrorCode`로 표현한다.
 - 영속 데이터는 MySQL, 세션·가입 인증·공유 초대코드는 Redis에 둔다. DB 트랜잭션은 Redis·메일·S3를 묶지 못하므로 실패 시 처리를 따로 둔다.
+- 앱은 `TZ=Asia/Seoul`에서 실행한다. `LocalDateTime.now()`와 Hibernate 시간대 설정이 이를 전제로 하며, UTC 서버에서는 API의 시각이 DB와 9시간 어긋난다.
 - 적용된 Flyway 파일은 수정하지 않고 새 버전을 추가한다.
 - Redis 세션과 쿠키로 인증하고 상태 변경 요청은 CSRF를 검사한다. `permitAll`은 CSRF 면제가 아니다.
 - Security 역할은 API 종류를 제한한다. 스터디 접근은 서비스에서 현재 계정·멤버십·역할로 다시 확인한다. 접근할 수 없는 스터디 상세는 404다.
