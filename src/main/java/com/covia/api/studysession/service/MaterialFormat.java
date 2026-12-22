@@ -1,15 +1,25 @@
-package com.covia.api.studysession;
+package com.covia.api.studysession.service;
 
+import com.covia.api.studysession.error.SessionErrorCode;
 import org.springframework.web.multipart.MultipartFile;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.zip.ZipInputStream;
 import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
-import java.io.*;
-import java.nio.charset.StandardCharsets;
-import java.util.*;
-import java.util.zip.ZipInputStream;
 
 record MaterialFormat(String name, String mime) {
     private static final long LIMIT = 20L * 1024 * 1024;
@@ -22,11 +32,13 @@ record MaterialFormat(String name, String mime) {
     static MaterialFormat inspect(MultipartFile file) {
         String name = file.getOriginalFilename();
         if (file.isEmpty() || file.getSize() > LIMIT || name == null || name.isBlank() || name.length() > 255 ||
-                name.contains("/") || name.contains("\\") || name.chars().anyMatch(Character::isISOControl)) throw SessionError.BAD_FILE.failure();
+                name.contains("/") || name.contains("\\") || name.chars().anyMatch(Character::isISOControl)) throw SessionErrorCode.BAD_FILE.failure();
         int dot = name.lastIndexOf('.');
         String extension = dot > 0 ? name.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
         String mime = TYPES.get(extension);
-        if (mime == null) throw SessionError.BAD_FILE.failure();
+        if (mime == null) {
+            throw SessionErrorCode.BAD_FILE.failure();
+        }
         try (var in = new BufferedInputStream(file.getInputStream())) {
             boolean valid = switch (extension) {
                 case "txt", "md" -> isText(in);
@@ -34,8 +46,10 @@ record MaterialFormat(String name, String mime) {
                 case "docx", "pptx" -> isOffice(in, extension, mime);
                 default -> isImage(in, mime);
             };
-            if (!valid) throw SessionError.BAD_FILE.failure();
-        } catch (IOException | XMLStreamException e) { throw SessionError.BAD_FILE.failure(); }
+            if (!valid) {
+                throw SessionErrorCode.BAD_FILE.failure();
+            }
+        } catch (IOException | XMLStreamException e) { throw SessionErrorCode.BAD_FILE.failure(); }
         return new MaterialFormat(name, mime);
     }
 
@@ -46,14 +60,18 @@ record MaterialFormat(String name, String mime) {
         while ((n = reader.read(chars)) > 0) {
             for (int i = 0; i < n; i++) {
                 char c = chars[i];
-                if (Character.isISOControl(c) && c != '\n' && c != '\r' && c != '\t') return false;
+                if (Character.isISOControl(c) && c != '\n' && c != '\r' && c != '\t') {
+                    return false;
+                }
             }
         }
         return true;
     }
 
     private static boolean isPdf(InputStream in, long size) throws IOException {
-        if (!Arrays.equals(in.readNBytes(5), "%PDF-".getBytes(StandardCharsets.US_ASCII))) return false;
+        if (!Arrays.equals(in.readNBytes(5), "%PDF-".getBytes(StandardCharsets.US_ASCII))) {
+            return false;
+        }
         in.skipNBytes(Math.max(0, size - 5 - 1024));
         return new String(in.readNBytes(1024), StandardCharsets.ISO_8859_1).contains("%%EOF");
     }
@@ -61,7 +79,9 @@ record MaterialFormat(String name, String mime) {
     private static boolean isImage(InputStream in, String mime) throws IOException {
         try (var image = new MemoryCacheImageInputStream(in)) {
             var readers = ImageIO.getImageReaders(image);
-            if (!readers.hasNext()) return false;
+            if (!readers.hasNext()) {
+                return false;
+            }
             var reader = readers.next();
             try {
                 reader.setInput(image);
@@ -82,14 +102,20 @@ record MaterialFormat(String name, String mime) {
             java.util.zip.ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
                 String name = entry.getName();
-                if (!names.add(name) || names.size() > 3000 || name.toLowerCase(Locale.ROOT).endsWith("vbaproject.bin")) return false;
+                if (!names.add(name) || names.size() > 3000 || name.toLowerCase(Locale.ROOT).endsWith("vbaproject.bin")) {
+                    return false;
+                }
                 var manifest = name.equals("[Content_Types].xml") ? new ByteArrayOutputStream() : null;
                 int n;
                 while ((n = zip.read(buffer)) != -1) {
                     total += n;
-                    if (total > 100L * 1024 * 1024) return false;
+                    if (total > 100L * 1024 * 1024) {
+                        return false;
+                    }
                     if (manifest != null) {
-                        if (manifest.size() + n > 1024 * 1024) return false;
+                        if (manifest.size() + n > 1024 * 1024) {
+                            return false;
+                        }
                         manifest.write(buffer, 0, n);
                     }
                 }
@@ -108,9 +134,13 @@ record MaterialFormat(String name, String mime) {
         try {
             boolean found = false;
             while (xml.hasNext()) {
-                if (xml.next() != XMLStreamConstants.START_ELEMENT) continue;
+                if (xml.next() != XMLStreamConstants.START_ELEMENT) {
+                    continue;
+                }
                 String type = xml.getAttributeValue(null, "ContentType");
-                if (type != null && type.toLowerCase(Locale.ROOT).contains("macroenabled")) return false;
+                if (type != null && type.toLowerCase(Locale.ROOT).contains("macroenabled")) {
+                    return false;
+                }
                 if ("Override".equals(xml.getLocalName()) && ("/" + main).equals(xml.getAttributeValue(null, "PartName"))
                         && (mime + ".main+xml").equals(type)) found = true;
             }
