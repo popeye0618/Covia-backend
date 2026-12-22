@@ -23,8 +23,6 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     public ResponseEntity<ApiResponse<Void>> handleBizException(
             BizException ex
     ) {
-        ErrorCode code = ex.getErrorCode();
-
         return ApiResponse.error(ex.getErrorCode(), ex.getMessage());
     }
 
