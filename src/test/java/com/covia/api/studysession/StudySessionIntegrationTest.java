@@ -37,6 +37,8 @@ import com.covia.api.studysession.service.SessionService;
 import com.covia.api.user.api.UserRegistration;
 import com.covia.api.user.api.login.dto.LoginAccount;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.ContentDisposition;
@@ -235,6 +237,36 @@ class StudySessionIntegrationTest {
     }
 
     @Test
+    void savingPresentationsDoesNotBlockAnotherStudy() {
+        long first = create();
+        long otherStudy = studies.create(leader, new StudyCreateIn("다른 스터디", "연습", null, Map.of())).id();
+        long second = sessions.create(leader, otherStudy, UUID.randomUUID(), EMPTY).id();
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            transactions.executeWithoutResult(status -> {
+                sessions.edit(member, study, first, new SessionPlanUpdateIn(0L, "회차", "목표", null, null,
+                        RecordingMode.OFF, List.of()));
+                // 첫 트랜잭션이 끝나기 전에 다른 스터디의 저장이 끝나야 한다. 빈 구간까지 잠그면 서로 기다린다.
+                CompletableFuture.runAsync(() -> sessions.edit(leader, otherStudy, second,
+                        new SessionPlanUpdateIn(0L, "회차", "목표", null, null, RecordingMode.OFF,
+                                List.of(new SessionPresentation(leader, "첫 발표")))), worker)
+                        .orTimeout(10, TimeUnit.SECONDS).join();
+            });
+        }
+        assertThat(sessions.detail(leader, otherStudy, second).presentations()).hasSize(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = RecordingMode.class, names = {"AUDIO", "AUDIO_VIDEO"})
+    void recordedSessionsRequireConsent(RecordingMode recording) {
+        long session = create();
+        sessions.edit(leader, study, session, new SessionPlanUpdateIn(0L, "회차", "목표", null, null, recording, List.of()));
+        sessions.start(leader, study, session);
+        var device = UUID.randomUUID();
+        fails(() -> liveEntry.join(member, study, session, false, device, null), SessionErrorCode.RECORDING_CONSENT_REQUIRED);
+        assertThat(liveEntry.join(member, study, session, true, device, null)).isInstanceOf(SessionSeatDecision.Reserved.class);
+    }
+
+    @Test
     void lastSeatGoesToOnlyOneMemberAndAFullRoomStillAllowsItsOwnDeviceToSwitch() throws Exception {
         long session = create();
         sessions.start(leader, study, session);
@@ -325,8 +357,11 @@ class StudySessionIntegrationTest {
         sessions.start(leader, study, session);
         var originalDevice = UUID.randomUUID();
         var original = reserve(member, session, originalDevice);
+        assertThat(liveEntry.confirmReservation(leader, study, session, original.reservationId())).isFalse();
+        assertThat(reserve(member, session, originalDevice)).isEqualTo(original);
         assertThat(liveEntry.confirmReservation(member, study, session, original.reservationId())).isTrue();
         assertThat(liveEntry.confirmReservation(member, study, session, original.reservationId())).isTrue();
+        assertThat(liveEntry.confirmReservation(leader, study, session, original.reservationId())).isFalse();
         assertThat(liveEntry.join(member, study, session, false, originalDevice, null))
                 .isEqualTo(new SessionSeatDecision.Connected(original.reservationId()));
 
@@ -351,6 +386,10 @@ class StudySessionIntegrationTest {
         long session = create();
         sessions.start(leader, study, session);
         var pending = reserve(member, session, UUID.randomUUID());
+        assertThat(db.queryForObject("""
+                select timestampdiff(second, utc_timestamp(6), expires_at) from session_entry_seats
+                where session_id=? and user_id=?
+                """, Integer.class, session, member)).isBetween(110, 120);
         for (int i = 0; i < 5; i++) {
             var user = addMember();
             var reserved = reserve(user, session, UUID.randomUUID());
