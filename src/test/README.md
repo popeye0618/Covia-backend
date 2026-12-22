@@ -22,7 +22,7 @@ API 테스트는 실제 컨트롤러, 입력 검증, 예외 처리기, `Security
 mock으로 대체하므로 MySQL, Redis, SMTP 환경 변수 없이 실행할 수 있다.
 기존 `BackendApplicationTests`는 이 명령의 실행 범위에 포함되지 않는다.
 
-전체 테스트는 전용 MySQL 데이터베이스와 Redis를 사용한다. 앱 부팅 시 Flyway가 V15까지 적용되어 스터디 권한, 회차, 준비 기록과 첨부 객체를 저장한다. `backend` 디렉터리에서 설정을 내보내고 `DB_URL`을 테스트 전용 데이터베이스로 지정한다.
+전체 테스트는 전용 MySQL 데이터베이스와 Redis를 사용한다. 앱 부팅 시 Flyway가 V17까지 적용되어 스터디 권한, 회차, 준비 기록, 첨부 객체, 회차별 강퇴 기록과 입장 자리를 저장한다. `backend` 디렉터리에서 설정을 내보내고 `DB_URL`을 테스트 전용 데이터베이스로 지정한다.
 Spring Boot와 Gradle은 `.env.local`을 자동으로 읽지 않는다.
 
 ```sh
@@ -138,7 +138,9 @@ V15 적용 후 모든 API 인스턴스가 진행 중 회차의 스터디 종료�
 
 파일 업로드에는 비공개 S3 버킷과 ClamAV의 clamd TCP 서비스가 필요하다. `STUDY_S3_BUCKET`, `AWS_REGION`, `STUDY_CLAM_HOST`, `STUDY_CLAM_PORT`를 설정한다. S3 호환 서버는 `STUDY_S3_ENDPOINT`도 설정한다. 백엔드의 AWS 자격 증명에 해당 버킷의 `study-materials/*` 객체 읽기·쓰기·삭제 권한을 준다. ClamAV의 스트림·파일 검사 한도는 20 MiB 이상으로 설정하고 서명 DB를 갱신한다. 버킷을 비공개로 유지하고 다운로드는 API를 통해 제공한다.
 
-회차와 첨부 경합은 [회차 통합 테스트](java/com/covia/api/studysession/StudySessionIntegrationTest.java)에서 검증한다. `COVIA_MIGRATION_TEST_URL`에 별도의 **빈 검증 DB**를 지정하면 V14의 스터디와 초대를 보존하는 V15 이관도 검증한다. 실제 로그인·파일 검사·다운로드의 브라우저 인수 절차는 [웹 실행 안내](../../../frontend/README.md)에 있다.
+회차와 첨부 경합, 강퇴된 회원의 같은 회차 재입장 차단은 [회차 통합 테스트](java/com/covia/api/studysession/StudySessionIntegrationTest.java)에서 검증한다. `COVIA_MIGRATION_TEST_URL`에 별도의 **빈 검증 DB**를 지정하면 V15 이관 시 기존 스터디·초대 보존과 V16 이관 시 기존 회차 보존도 검증한다. 실제 로그인·파일 검사·다운로드의 브라우저 인수 절차는 [웹 실행 안내](../../../frontend/README.md)에 있다.
+
+화상 입장 자리는 한 회차에 6개다. 서비스 테스트에서는 같은 기기의 재요청이 동일한 예약을 반환하고, 다른 기기는 현재 예약 ID로 전환을 확인해야 교체되는지 검증한다. 미확정 예약은 2분 후 재사용할 수 있다. 연결 확정·해제에는 해당 예약 ID를 사용한다. 교체된 기기의 늦은 확정·해제 요청은 새 자리에 영향을 주지 않는다. V17 이관 테스트에는 진행 중 회차와 기존 강퇴 기록을 포함한다.
 
 2026-11-23에 격리된 MySQL 8과 Redis에서 기본 테스트 254건, Redis 통합 테스트 23건이 실패·생략 없이 통과했다. 최종 JAR와 웹 빌드를 연결한 Chrome 인수 테스트에서는 두 계정의 동시 편집, 발표 순서 변경, 준비 체크, SeaweedFS S3·ClamAV를 통한 첨부, 회차·스터디 종료와 탈퇴 직후 다운로드 차단을 확인했다.
 
