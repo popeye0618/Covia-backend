@@ -12,9 +12,7 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  REVIEW_MODEL: claude-opus-5-6
-
+# AI 검증은 개발자 컴퓨터에서 .github/scripts/review.py로 실행하고 ai-review 상태로 기록한다.
 # 초안 PR은 모든 작업을 건너뛴다. 준비되면 ready_for_review로 전체가 다시 실행된다.
 jobs:
   test:
@@ -22,8 +20,6 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    outputs:
-      reviewers: ${{ steps.reviewers.outputs.list }}
     services:
       mysql:
         image: mysql:8.4
@@ -75,15 +71,6 @@ jobs:
             exit 1
           fi
 
-      - name: 필요한 AI 검증 선택
-        id: reviewers
-        run: |
-          list='["correctness","security","design"]'
-          if git diff --name-only --no-renames HEAD^1 HEAD | grep -qE '^src/main/resources/db/|/(entity|repository)/'; then
-            list='["correctness","security","design","database"]'
-          fi
-          echo "list=$list" >> "$GITHUB_OUTPUT"
-
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -98,7 +85,7 @@ jobs:
           mysql -h 127.0.0.1 -uroot -pci-only -e 'CREATE DATABASE covia_migration_test'
 
       - name: 빌드와 전체 테스트
-        run: ./gradlew build redisIntegrationTest --continue
+        run: ./gradlew assemble test redisIntegrationTest --continue
 
       - name: 건너뛴 테스트가 없는지 확인
         run: |
@@ -116,6 +103,26 @@ jobs:
           path: build/reports/tests
           overwrite: true
           if-no-files-found: ignore
+
+  lint:
+    name: 린트
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - name: Checkstyle
+        run: ./gradlew checkstyleMain checkstyleTest --continue
+      - name: 검증 스크립트 테스트
+        working-directory: .github/scripts
+        run: python3 -m unittest
 
   secrets:
     name: 비밀값 검사
@@ -138,108 +145,3 @@ jobs:
           tar -xzf "$file" gitleaks
           cd "$GITHUB_WORKSPACE"
           "$RUNNER_TEMP/gitleaks" git --redact --no-banner .
-
-  review:
-    name: AI 검증 (${{ matrix.reviewer }})
-    needs: [test, secrets]
-    # 외부 포크에는 토큰이 전달되지 않는다. 검증 결과가 없으므로 gate가 차단한다.
-    if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      pull-requests: read
-    strategy:
-      fail-fast: false
-      matrix:
-        reviewer: ${{ fromJSON(needs.test.outputs.reviewers) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-
-      - name: 검증 자료 준비
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          mkdir .review
-          git diff HEAD^1 HEAD > .review/pr.diff
-          gh pr view "$PR" --json title,body -q '"# " + .title + "\n\n" + .body' > .review/pr.md
-          gh pr view "$PR" --json comments \
-            -q '[.comments[] | select(.author.login == "github-actions" and (.body | startswith("<!-- covia-gate -->")))] | last | .body // "이전 검증 없음"' \
-            > .review/previous.md
-
-      - name: Claude 검증
-        id: claude
-        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
-        with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ github.token }}
-          prompt: |
-            이 Pull Request를 검증하세요. 먼저 아래 두 파일을 읽고 그대로 따르세요.
-            1. .github/review/common.md
-            2. .github/review/${{ matrix.reviewer }}.md
-          claude_args: |
-            --model ${{ env.REVIEW_MODEL }}
-            --max-turns 60
-            --allowedTools Read,Grep,Glob
-            --disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task
-            --json-schema '{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["severity","file","line","title","scenario","suggestion"],"properties":{"severity":{"type":"string","enum":["blocking","advisory"]},"file":{"type":"string"},"line":{"type":"integer"},"title":{"type":"string"},"scenario":{"type":"string"},"suggestion":{"type":"string"}}}}}}'
-
-      - name: 결과 저장
-        env:
-          RESULT: ${{ steps.claude.outputs.structured_output }}
-          REVIEWER: ${{ matrix.reviewer }}
-        run: |
-          test -n "$RESULT"
-          mkdir -p "$RUNNER_TEMP/result"
-          printf '%s' "$RESULT" > "$RUNNER_TEMP/result/$REVIEWER.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: review-${{ matrix.reviewer }}
-          path: ${{ runner.temp }}/result/${{ matrix.reviewer }}.json
-          overwrite: true
-
-  # 브랜치 보호가 요구하는 유일한 검사다. 이름을 바꾸면 보호 규칙도 함께 바꿔야 한다.
-  gate:
-    name: gate
-    needs: [test, secrets, review]
-    if: ${{ always() && !cancelled() && !github.event.pull_request.draft }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: review-*
-          path: ${{ runner.temp }}/reviews
-          merge-multiple: true
-      - name: 판정
-        id: verdict
-        env:
-          TEST_RESULT: ${{ needs.test.result }}
-          SECRETS_RESULT: ${{ needs.secrets.result }}
-          REVIEWERS: ${{ needs.test.outputs.reviewers }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-        run: python3 .github/scripts/gate.py "$RUNNER_TEMP/reviews" "$RUNNER_TEMP/comment.md"
-      - name: 피드백 댓글 갱신
-        if: ${{ always() && steps.verdict.outcome != 'skipped' && github.event.pull_request.head.repo.full_name == github.repository }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
-            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- covia-gate -->"))) | .id' | tail -1)
-          if [ -n "$id" ]; then
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@"$RUNNER_TEMP/comment.md" --silent
-          else
-            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F body=@"$RUNNER_TEMP/comment.md" --silent
-          fi
