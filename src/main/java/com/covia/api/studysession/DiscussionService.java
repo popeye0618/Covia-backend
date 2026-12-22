@@ -51,7 +51,6 @@ public class DiscussionService {
         question(session, question);
         var current = db.sql("select author_id as owner_id, version from session_answers where question_id=? and id=?")
                 .params(question, answer).query(PreparationService.OwnerVersion.class).optional().orElseThrow(SessionError.MISSING::failure);
-        SessionAccess.owner(current.ownerId(), user);
         SessionAccess.version(current.version(), version);
     }
 
