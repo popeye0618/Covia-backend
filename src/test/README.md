@@ -142,6 +142,8 @@ V15 적용 후 모든 API 인스턴스가 진행 중 회차의 스터디 종료�
 
 화상 입장 자리는 한 회차에 6개다. 서비스 테스트에서는 같은 기기의 재요청이 동일한 예약을 반환하고, 다른 기기는 현재 예약 ID로 전환을 확인해야 교체되는지 검증한다. 미확정 예약은 2분 후 재사용할 수 있다. 연결 확정·해제에는 해당 예약 ID를 사용한다. 교체된 기기의 늦은 확정·해제 요청은 새 자리에 영향을 주지 않는다. V17 이관 테스트에는 진행 중 회차와 기존 강퇴 기록을 포함한다.
 
+화상 입장은 `POST /api/studies/{studyId}/sessions/{sessionId}/live/join`이다. 정상 응답은 `READY`(LiveKit 주소와 토큰) 또는 `SWITCH_REQUIRED`(현재 예약 ID)다. 기기를 바꾸려면 받은 예약 ID를 `confirmedReservationId`로 다시 보낸다. [서비스 테스트](java/com/covia/api/studysession/service/LiveJoinServiceTest.java)는 토큰의 서명·권한·만료를, [API 테스트](java/com/covia/api/studysession/LiveJoinApiIntegrationTest.java)는 응답과 거절, 예약 롤백을 LiveKit 서버 없이 검증한다. 실제 화상 연결은 이 테스트의 범위가 아니다. 직접 확인할 때는 `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`을 LiveKit 서버에 등록한 값으로 설정한다.
+
 2026-11-23에 격리된 MySQL 8과 Redis에서 기본 테스트 254건, Redis 통합 테스트 23건이 실패·생략 없이 통과했다. 최종 JAR와 웹 빌드를 연결한 Chrome 인수 테스트에서는 두 계정의 동시 편집, 발표 순서 변경, 준비 체크, SeaweedFS S3·ClamAV를 통한 첨부, 회차·스터디 종료와 탈퇴 직후 다운로드 차단을 확인했다.
 
 ## 스터디 초대·참여와 멤버 목록
