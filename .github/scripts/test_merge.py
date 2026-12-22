@@ -3,6 +3,7 @@ import unittest
 from unittest import mock
 
 import merge
+import review
 
 SHA = "abc"
 REPO = "o/r"
@@ -19,7 +20,9 @@ class PathTest(unittest.TestCase):
 
     def test_auth_data_settings_and_unknown_locations_need_a_human(self):
         for name in (API + "auth/service/LoginService.java", API + "user/entity/AuthIdentity.java",
-                     API + "user/service/UserLoginQueryService.java", API + "study/entity/StudyGuest.java",
+                     API + "user/service/UserLoginQueryService.java", API + "user/entity/User.java",
+                     API + "user/service/UserWithdrawalService.java", API + "global/config/CorsConfig.java",
+                     API + "global/RedisConfig.java", API + "study/migration/V16__Backfill.java", API + "study/entity/StudyGuest.java",
                      API + "study/service/StudyGuestSessionAccessService.java", API + "study/api/login/GuestLoginQuery.java",
                      API + "BackendApplication.java", "src/main/java/db/migration/V16__Backfill.java",
                      "src/main/resources/db/migration/V16__스터디.sql", "src/main/resources/redis/signup/verify-code.lua",
@@ -33,9 +36,10 @@ class PathTest(unittest.TestCase):
 
 
 class MergeTest(unittest.TestCase):
-    def execute(self, ci="success", ai="success", files=(API + "study/A.java",), count=None, merge_fails=False, **pull):
+    def execute(self, ci="success", ai="success", files=(API + "study/A.java",), count=None, merge_fails=False,
+                description="통과", **pull):
         self.calls = []
-        info = {"number": 7, "state": "open", "draft": False, "base": {"ref": "main"},
+        info = {"number": 7, "state": "open", "draft": False, "base": {"ref": "main"}, "html_url": "u/7",
                 "head": {"sha": SHA, "repo": {"full_name": REPO}}, **pull}
 
         def gh(*args, **_):
@@ -48,7 +52,8 @@ class MergeTest(unittest.TestCase):
             if "/actions/" in path:
                 return ci
             if path.endswith("/status"):
-                return ai
+                return json.dumps({"statuses": [{"context": "ai-review", "state": ai, "target_url": "u/7",
+                                                 "description": description}] if ai else []})
             if path.endswith(f"/commits/{SHA}/pulls"):
                 return json.dumps([info])
             if path.endswith("/files"):
@@ -75,14 +80,15 @@ class MergeTest(unittest.TestCase):
             self.assertFalse(self.merged(), (ci, ai))
 
     def test_never_merges_an_unsuitable_pull_request(self):
-        for change in ({"state": "closed"}, {"draft": True}, {"base": {"ref": "dev"}},
+        for change in ({"state": "closed"}, {"draft": True}, {"html_url": "u/8"}, {"base": {"ref": "dev"}},
                        {"head": {"sha": "new", "repo": {"full_name": REPO}}},
                        {"head": {"sha": SHA, "repo": {"full_name": "fork/r"}}}, {"head": {"sha": SHA, "repo": None}}):
             self.assertEqual("대상 없음", self.execute(**change))
             self.assertFalse(self.merged(), change)
 
     def test_hands_protected_or_incomplete_changes_to_a_human(self):
-        for options in ({"files": (API + "study/A.java", "build.gradle")}, {"count": 3001}):
+        for options in ({"files": (API + "study/A.java", "build.gradle")}, {"count": 3001},
+                        {"description": review.HUMAN}):
             self.assertEqual("사람 확인", self.execute(**options))
             self.assertFalse(self.merged())
             self.assertTrue(any("/issues/7/comments" in " ".join(c) for c in self.calls))
