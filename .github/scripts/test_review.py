@@ -1,6 +1,8 @@
 import contextlib
+import fcntl
 import io
 import json
+import tempfile
 import threading
 import unittest
 import uuid
@@ -76,17 +78,48 @@ class RunTest(unittest.TestCase):
             return 0
 
         url = f"https://example.test/lock/{uuid.uuid4()}"
-        with mock.patch.object(review, "run", lambda *_: url), mock.patch.object(review, "review", slow):
+        real, attempts = fcntl.flock, []
+
+        def flock(*args):
+            attempts.append(args)
+            if len(attempts) == 2:
+                waiting.set()
+            real(*args)
+
+        waiting = threading.Event()
+        with mock.patch.object(review, "run", lambda *_: url), mock.patch.object(review, "review", slow), \
+                mock.patch.object(review.fcntl, "flock", flock):
             threads = [threading.Thread(target=review.main, args=("7",)) for _ in range(2)]
             threads[0].start()
             self.assertTrue(entered.wait(5))
             threads[1].start()
-            threads[1].join(0.3)
+            self.assertTrue(waiting.wait(5))
+            threads[1].join(0.2)
             self.assertEqual(["start"], order)
             release.set()
             for thread in threads:
                 thread.join(5)
         self.assertEqual(["start", "end", "start", "end"], order)
+
+    def test_waits_until_the_merge_commit_contains_the_new_head(self):
+        def run(*args, **_):
+            return f"m-{self.heads[0]} base {self.heads.pop(0)}" if "rev-list" in args else ""
+
+        with mock.patch.object(review, "run", run), mock.patch.object(review.time, "sleep"):
+            self.heads = ["old", "old", "new"]
+            self.assertEqual("m-new", review.merge_commit("7", "new"))
+            self.heads = ["old"] * 12
+            with self.assertRaises(review.Stop):
+                review.merge_commit("7", "new")
+
+    def test_codex_does_not_receive_application_secrets(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.dict(review.os.environ, {"DB_PASSWORD": "x", "GH_TOKEN": "x"}), \
+                mock.patch.object(review.subprocess, "run") as called:
+            self.assertIsNone(review.ask_codex("tests", review.Path(temp), review.Path(temp)))
+        env = called.call_args.kwargs["env"]
+        self.assertIn("PATH", env)
+        self.assertFalse({"DB_PASSWORD", "GH_TOKEN"} & set(env))
 
     def test_untrusted_or_unready_pr_is_refused(self):
         review.check_pr(PR)
@@ -98,16 +131,18 @@ class RunTest(unittest.TestCase):
 class RecordingTest(unittest.TestCase):
     """댓글과 상태가 어떤 순서로 기록되는지 외부 명령을 대체해 확인한다."""
 
-    def execute(self, results, heads=("abc", "abc"), bodies=("b", "b"), comment_fails=False):
+    def execute(self, results, heads=("abc", "abc"), bodies=("b", "b"), comment_fails=False, later=None):
         self.events, heads, bodies = [], list(heads), list(bodies)
 
         def run(*args, **_):
             text = " ".join(args)
             if "/statuses/" in text:
+                self.assertIn("target_url=https://example.test/o/r/pull/7", args)
                 self.events.append(next(a for a in args if a.startswith("state=")).removeprefix("state="))
                 self.description = next(a for a in args if a.startswith("description="))
             elif args[:3] == ("gh", "pr", "view"):
-                return json.dumps({**PR, "title": "t", "body": bodies.pop(0), "headRefOid": heads.pop(0),
+                change = later or {} if len(heads) == 1 else {}
+                return json.dumps({**PR, **change, "title": "t", "body": bodies.pop(0), "headRefOid": heads.pop(0),
                                    "url": "https://example.test/o/r/pull/7"})
             elif "--input" in args:
                 if comment_fails:
@@ -132,7 +167,7 @@ class RecordingTest(unittest.TestCase):
         self.assertNotIn(merge.AI_HUMAN, self.description)
 
     def test_interrupted_review_never_records_success(self):
-        for options in ({"heads": ("abc", "new")}, {"bodies": ("b", "수정")}, {"comment_fails": True}):
+        for options in ({"later": {"isDraft": True}}, {"later": {"baseRefName": "dev"}}, {"heads": ("abc", "new")}, {"bodies": ("b", "수정")}, {"comment_fails": True}):
             with self.assertRaises(review.Stop):
                 self.execute({"tests": result()}, **options)
             self.assertEqual(["pending", "error"], self.events)

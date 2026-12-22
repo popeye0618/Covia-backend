@@ -20,6 +20,9 @@ from pathlib import Path
 CONTEXT = "ai-review"
 MARKER = "<!-- covia-ai-review -->"
 TIMEOUT = 20 * 60
+# .env.local을 내보낸 셸에서 실행해도 DB·메일 비밀번호가 Codex에 전달되지 않게 필요한 것만 넘긴다.
+CODEX_ENV = ("PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL", "TMPDIR", "CODEX_HOME",
+             "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE")
 MAX_COMMENT = 60000
 NAMES = {"quality": "코드 품질", "correctness": "정확성·동시성", "security": "보안·인가",
          "tests": "테스트", "design": "설계·API", "database": "DB"}
@@ -143,7 +146,7 @@ def ask_codex(reviewer, folder, output):
               f"1. .github/review/common.md\n2. .github/review/{reviewer}.md\n")
     result, log = output / f"{reviewer}.json", output / f"{reviewer}.log"
     started = time.monotonic()
-    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    env = {k: v for k, v in os.environ.items() if k in CODEX_ENV}
     try:
         with log.open("w") as stream:
             subprocess.run(["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--ignore-user-config",
@@ -190,6 +193,7 @@ def review(number, repo_url):
         results = inspect(pr, merge_commit(number, sha), comment and comment["body"])
         state, human, body = render(results, sha, repo_url)
         now = json.loads(run("gh", "pr", "view", number, "--json", fields))
+        check_pr(now)
         if any(now[key] != pr[key] for key in ("headRefOid", "title", "body")):
             raise Stop("검증 중에 커밋이나 PR 설명이 바뀌었습니다. 다시 실행하세요.")
         # 댓글을 먼저 남긴다. success 상태가 기록되면 바로 머지될 수 있다.

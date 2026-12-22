@@ -4,9 +4,12 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
+  # Gradle 캐시는 main에서 실행할 때만 저장된다. PR이 의존성을 매번 새로 받지 않게 한다.
+  push:
+    branches: [main]
 
 concurrency:
-  group: pr-${{ github.event.pull_request.number }}
+  group: pr-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -64,6 +67,7 @@ jobs:
           persist-credentials: false
 
       - name: 기존 마이그레이션 변경 금지
+        if: github.event_name == 'pull_request'
         run: |
           changed=$(git diff --name-only --no-renames --diff-filter=MDT HEAD^1 HEAD -- src/main/resources/db/migration src/main/java/db/migration)
           if [ -n "$changed" ]; then
