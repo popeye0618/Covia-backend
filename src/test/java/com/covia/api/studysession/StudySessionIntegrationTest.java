@@ -255,6 +255,32 @@ class StudySessionIntegrationTest {
         assertThat(sessions.detail(leader, otherStudy, second).presentations()).hasSize(1);
     }
 
+    @Test
+    void editingReplacesAllSavedPresentations() {
+        long session = create();
+        var first = new SessionPresentation(member, "첫 발표");
+        var second = new SessionPresentation(leader, "둘째 발표");
+        long version = 0;
+        for (var presentations : List.of(List.of(first, second), List.of(second), List.<SessionPresentation>of())) {
+            sessions.edit(member, study, session, new SessionPlanUpdateIn(version++, "회차", "목표", null, null,
+                    RecordingMode.OFF, presentations));
+            assertThat(detail(session).presentations()).isEqualTo(presentations);
+        }
+    }
+
+    @Test
+    void aMemberWhoLeftCannotConfirmButCanReleaseTheirReservation() {
+        long session = create();
+        sessions.start(leader, study, session);
+        var reserved = reserve(member, session, UUID.randomUUID());
+        studies.leave(member, study);
+
+        fails(() -> liveEntry.confirmReservation(member, study, session, reserved.reservationId()), StudyErrorCode.STUDY_NOT_FOUND);
+        assertThat(db.queryForObject("select expires_at is not null from session_entry_seats where session_id=? and user_id=?",
+                Boolean.class, session, member)).isTrue();
+        assertThat(liveEntry.releaseReservation(member, session, reserved.reservationId())).isTrue();
+    }
+
     @ParameterizedTest
     @EnumSource(value = RecordingMode.class, names = {"AUDIO", "AUDIO_VIDEO"})
     void recordedSessionsRequireConsent(RecordingMode recording) {
