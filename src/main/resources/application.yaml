@@ -94,6 +94,10 @@ management:
         enabled: true
 
 app:
+  livekit:
+    url: ${LIVEKIT_URL:}
+    api-key: ${LIVEKIT_API_KEY:}
+    api-secret: ${LIVEKIT_API_SECRET:}
   study-session:
     start-enabled: ${STUDY_SESSION_START_ENABLED:false}
     s3-bucket: ${STUDY_S3_BUCKET:}
