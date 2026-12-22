@@ -35,6 +35,8 @@ jobs:
           --health-cmd "mysqladmin ping -h 127.0.0.1 -pci-only"
           --health-interval 5s --health-timeout 5s --health-retries 30
     env:
+      # 앱이 LocalDateTime.now()를 한국 시각으로 가정한다. UTC로 실행하면 저장값과 9시간 어긋난다.
+      TZ: Asia/Seoul
       SPRING_PROFILES_ACTIVE: test
       SERVER_PORT: 8080
       DB_URL: jdbc:mysql://127.0.0.1:3306/covia_test
