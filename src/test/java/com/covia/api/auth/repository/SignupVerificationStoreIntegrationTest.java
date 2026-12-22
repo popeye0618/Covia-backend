@@ -151,7 +151,8 @@ class SignupVerificationStoreIntegrationTest {
             assertThat(redisTemplate.opsForValue().get(key("failures"))).isEqualTo(String.valueOf(attempt));
             long codeTtl = redisTemplate.getExpire(key("code"), TimeUnit.MILLISECONDS);
             long failuresTtl = redisTemplate.getExpire(key("failures"), TimeUnit.MILLISECONDS);
-            assertThat(failuresTtl).isPositive().isLessThanOrEqualTo(codeTtl);
+            // 스크립트가 남은 시간을 읽고 다시 설정하는 사이 몇 밀리초가 지날 수 있다.
+            assertThat(failuresTtl).isPositive().isLessThanOrEqualTo(codeTtl + 100);
             assertThat(store.isVerified(session, email)).isFalse();
         }
 
