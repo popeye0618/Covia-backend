@@ -65,7 +65,7 @@ jobs:
 
       - name: 기존 마이그레이션 변경 금지
         run: |
-          changed=$(git diff --name-only --no-renames --diff-filter=MD HEAD^1 HEAD -- src/main/resources/db/migration)
+          changed=$(git diff --name-only --no-renames --diff-filter=MDT HEAD^1 HEAD -- src/main/resources/db/migration src/main/java/db/migration)
           if [ -n "$changed" ]; then
             echo "::error::적용된 Flyway 파일은 수정·삭제하지 말고 새 버전을 추가하세요: $changed"
             exit 1
