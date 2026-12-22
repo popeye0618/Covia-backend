@@ -7,7 +7,7 @@ import java.util.UUID;
 public record SessionJoinIn(
         @NotNull
         UUID deviceId,
-        boolean recordingConsent,
+        Boolean recordingConsent,
         UUID confirmedReservationId
 ) {
 }
