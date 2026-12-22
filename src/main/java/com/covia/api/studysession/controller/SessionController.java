@@ -6,7 +6,10 @@ import com.covia.api.global.response.CommonSuccessCode;
 import com.covia.api.studysession.dto.SessionCreateIn;
 import com.covia.api.studysession.dto.SessionDetailOut;
 import com.covia.api.studysession.dto.SessionHeaderOut;
+import com.covia.api.studysession.dto.SessionJoinIn;
+import com.covia.api.studysession.dto.SessionJoinOut;
 import com.covia.api.studysession.dto.SessionPlanUpdateIn;
+import com.covia.api.studysession.service.LiveJoinService;
 import com.covia.api.studysession.service.SessionService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -29,6 +32,7 @@ import java.util.UUID;
 @RequestMapping("/api/studies/{studyId}/sessions")
 public class SessionController {
     private final SessionService sessions;
+    private final LiveJoinService liveJoin;
 
     @GetMapping
     public ResponseEntity<ApiResponse<List<SessionHeaderOut>>> list(
@@ -63,6 +67,13 @@ public class SessionController {
             @AuthenticationPrincipal LoginUserDetails caller, @PathVariable long studyId,
             @PathVariable long sessionId) {
         return ApiResponse.ok(CommonSuccessCode.OK, null, sessions.start(caller.getUserId(), studyId, sessionId));
+    }
+
+    @PostMapping("/{sessionId}/live/join")
+    public ResponseEntity<ApiResponse<SessionJoinOut>> join(
+            @AuthenticationPrincipal LoginUserDetails caller, @PathVariable long studyId,
+            @PathVariable long sessionId, @Valid @RequestBody SessionJoinIn input) {
+        return ApiResponse.ok(CommonSuccessCode.OK, null, liveJoin.join(caller.getUserId(), studyId, sessionId, input));
     }
 
     @PostMapping("/{sessionId}/end")
