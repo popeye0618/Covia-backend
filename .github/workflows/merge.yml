@@ -1,33 +1,52 @@
 name: PR 머지
 
 # main에 있는 이 파일로 실행되므로 PR이 자신의 머지 조건을 바꿀 수 없다.
+# CI와 AI 검증 중 나중에 끝난 쪽이 머지를 시작한다.
 on:
   workflow_run:
     workflows: ["PR 검증"]
     types: [completed]
+  status:
 
 permissions: {}
+
+concurrency:
+  group: merge-${{ github.event.workflow_run.head_sha || github.event.sha }}
 
 jobs:
   merge:
     if: >-
-      ${{ github.event.workflow_run.conclusion == 'success'
+      ${{ (github.event_name == 'status' && github.event.context == 'ai-review' && github.event.state == 'success')
+      || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
       && github.event.workflow_run.event == 'pull_request'
-      && github.event.workflow_run.head_repository.full_name == github.repository }}
+      && github.event.workflow_run.head_repository.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: write
       pull-requests: write
+      statuses: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      PR: ${{ github.event.workflow_run.pull_requests[0].number }}
-      SHA: ${{ github.event.workflow_run.head_sha }}
+      SHA: ${{ github.event.workflow_run.head_sha || github.event.sha }}
     steps:
       - name: 자동 머지 또는 사람에게 넘기기
         run: |
           set -euo pipefail
+          ci=$(gh api "repos/$GH_REPO/actions/workflows/pr.yml/runs?head_sha=$SHA&event=pull_request" \
+            --jq '.workflow_runs[0].conclusion // "없음"')
+          ai=$(gh api "repos/$GH_REPO/commits/$SHA/status" \
+            --jq '[.statuses[] | select(.context == "ai-review") | .state][0] // "없음"')
+          echo "CI=$ci AI=$ai"
+          if [ "$ci" != success ] || [ "$ai" != success ]; then exit 0; fi
+
+          PR=$(gh api "repos/$GH_REPO/commits/$SHA/pulls" | jq -r --arg sha "$SHA" --arg repo "$GH_REPO" \
+            '[.[] | select(.state == "open" and (.draft | not) and .base.ref == "main"
+              and .head.sha == $sha and .head.repo.full_name == $repo) | .number][0] // empty')
+          if [ -z "$PR" ]; then echo "이 커밋을 최신으로 둔 열린 PR 없음"; exit 0; fi
+
           notice() {
             printf '<!-- covia-merge -->\n%s\n' "$1" > "$RUNNER_TEMP/notice.md"
             id=$(gh api --paginate "repos/$GH_REPO/issues/$PR/comments" \
@@ -39,31 +58,22 @@ jobs:
             fi
           }
 
-          if [ -z "$PR" ]; then echo "연결된 PR 없음"; exit 0; fi
-          state=$(gh pr view "$PR" --json state,isDraft,headRefOid,baseRefName \
-            -q '[.state, .isDraft, .headRefOid, .baseRefName] | join(" ")')
-          if [ "$state" != "OPEN false $SHA main" ]; then
-            echo "검증 이후 PR 상태가 바뀜: $state"; exit 0
-          fi
-
-          # 사람이 확인할 변경: 검증 기준 자체, 빌드 도구, 인증, 데이터를 지우는 마이그레이션
-          gh api --paginate "repos/$GH_REPO/pulls/$PR/files" --jq '.[]' > "$RUNNER_TEMP/files.jsonl"
-          reasons=$(jq -r '
-            (.filename, .previous_filename // empty) as $f
-            | if ($f | test("^(\\.github|\\.claude|gradle)/|^(CLAUDE\\.md|AGENTS\\.md|\\.mcp\\.json|\\.gitleaks.*|gradlew.*|.*\\.gradle)$|^src/main/java/com/covia/api/auth/"))
-              then $f
-              elif ($f | startswith("src/main/resources/db/migration/")) and
-                (.patch == null or (.patch | test("(?im)^\\+.*(drop\\s+(table|column)|truncate|delete\\s+from)")))
-              then $f
-              else empty end' "$RUNNER_TEMP/files.jsonl" | sort -u)
+          # 사람이 확인할 변경: 검증 기준, 빌드 설정, 앱 설정, 인증·로그인, 모든 마이그레이션.
+          # 삭제 구문만 골라내면 DROP의 COLUMN 생략 같은 문법을 놓치므로 마이그레이션은 전부 넘긴다.
+          human='^(\.github|\.claude|\.codex|config|gradle|buildSrc)/'
+          human+='|(^|/)(CLAUDE|AGENTS)(\.[^/]*)?\.md$|^\.mcp\.json$|^\.gitleaks|^gradlew|\.gradle(\.kts)?$|^gradle\.properties$'
+          human+='|^src/main/resources/(application|db/)'
+          human+='|^src/main/java/.*(/auth/|/login/|Security|Login|GuestSession)'
+          files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)')
+          reasons=$(grep -E "$human" <<< "$files" | sort -u || true)
           if [ -n "$reasons" ]; then
-            notice "검증은 통과했지만 사람이 확인하고 머지해야 하는 파일이 있습니다.
+            notice "검증은 모두 통과했습니다. 사람이 확인하고 머지해야 하는 파일이 있습니다.
 
           $(sed 's/.*/- `&`/' <<< "$reasons")"
             exit 0
           fi
 
           if ! gh pr merge "$PR" --rebase --delete-branch --match-head-commit "$SHA"; then
-            notice "검증은 통과했지만 자동 머지하지 못했습니다. 브랜치를 최신 main으로 갱신하거나 충돌을 해결한 뒤 다시 푸시하세요."
+            notice "검증은 통과했지만 자동 머지하지 못했습니다. 브랜치를 최신 main으로 갱신하거나 충돌을 해결해 푸시한 뒤 AI 검증을 다시 실행하세요."
             exit 1
           fi
