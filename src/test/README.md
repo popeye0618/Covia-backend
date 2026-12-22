@@ -34,7 +34,7 @@ export TZ=Asia/Seoul
 ./gradlew test redisIntegrationTest
 ```
 
-PR을 올리면 GitHub에서 같은 테스트를 MySQL 8.4와 Redis로 실행한다. 마이그레이션 테스트용 빈 DB도 준비하며, 건너뛴 테스트가 있으면 실패한다. 설정은 `.github/workflows/pr.yml`에 있다.
+`main` 대상 PR을 올리면 GitHub에서 같은 테스트를 MySQL 8.4와 Redis로 실행한다. 마이그레이션 테스트용 빈 DB도 준비하며, 건너뛴 테스트가 있으면 실패한다. 초안 PR에서는 실행하지 않고 검토 준비 상태로 바꾸면 시작한다. 설정은 `.github/workflows/pr.yml`에 있다.
 
 환경변수 값에 공백이 있으면 `.env` 파일에서 따옴표로 감싸야 셸이 값을 온전히 읽는다.
 
