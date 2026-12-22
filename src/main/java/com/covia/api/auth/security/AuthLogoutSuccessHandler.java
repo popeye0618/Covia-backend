@@ -1,7 +1,6 @@
 package com.covia.api.auth.security;
 
 import com.covia.api.global.response.ApiResponse;
-import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;

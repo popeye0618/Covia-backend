@@ -1,7 +1,6 @@
 package com.covia.api.auth.repository;
 
 import com.covia.api.auth.enums.VerificationResult;
-import com.covia.api.auth.error.AuthErrorCode;
 import com.covia.api.global.error.BizException;
 import com.covia.api.global.error.CommonErrorCode;
 import lombok.RequiredArgsConstructor;

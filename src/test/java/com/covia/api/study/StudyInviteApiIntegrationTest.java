@@ -459,7 +459,7 @@ class StudyInviteApiIntegrationTest {
 
     @Test
     void sentAndReceivedListsContainOnlyTheAuthorizedEmailInvitations() throws Exception {
-        String code = sendInvite(first.email());
+        sendInvite(first.email());
         long inviteId = jdbc.queryForObject("select id from study_invites where study_id=?", Long.class, studyId);
         read(leader, sentPath()).andExpect(status().isOk()).andExpect(jsonPath("$.data", hasSize(1)))
                 .andExpect(jsonPath("$.data[0].id").value(inviteId))
