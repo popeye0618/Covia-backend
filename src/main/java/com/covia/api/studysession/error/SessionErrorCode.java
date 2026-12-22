@@ -21,7 +21,11 @@ public enum SessionErrorCode implements ErrorCode {
     INFECTED("SES_ERR-010", HttpStatus.UNPROCESSABLE_CONTENT, "파일 검사에서 위협이 발견되었습니다."),
     FILE_UNAVAILABLE("SES_ERR-011", HttpStatus.SERVICE_UNAVAILABLE, "파일 서비스를 사용할 수 없습니다. 다시 시도해주세요."),
     BAD_LINK("SES_ERR-012", HttpStatus.BAD_REQUEST, "http 또는 https 웹 주소를 입력해주세요."),
-    START_DISABLED("SES_ERR-013", HttpStatus.SERVICE_UNAVAILABLE, "회차 시작 기능을 준비하고 있습니다.");
+    START_DISABLED("SES_ERR-013", HttpStatus.SERVICE_UNAVAILABLE, "회차 시작 기능을 준비하고 있습니다."),
+    RECORDING_CONSENT_REQUIRED("SES_ERR-014", HttpStatus.FORBIDDEN, "이 회차에 입장하려면 녹음·녹화에 동의해주세요."),
+    ENTRY_BANNED("SES_ERR-015", HttpStatus.FORBIDDEN, "이 회차에서 강퇴되어 다시 입장할 수 없습니다."),
+    ROOM_FULL("SES_ERR-016", HttpStatus.CONFLICT, "화상 정원 6명이 모두 찼습니다."),
+    RESERVATION_EXPIRED("SES_ERR-017", HttpStatus.CONFLICT, "기존 입장 예약이 만료되었거나 해제되었습니다. 다시 입장해주세요.");
 
     private final String code;
     private final HttpStatus httpStatus;

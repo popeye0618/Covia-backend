@@ -1,0 +1,83 @@
+package com.covia.api.studysession.repository;
+
+import lombok.RequiredArgsConstructor;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.UUID;
+
+@Repository
+@RequiredArgsConstructor
+public class SessionSeatRepository {
+    private final JdbcClient db;
+
+    public record Seat(int seatNo, Long userId, UUID deviceId, UUID reservationId, LocalDateTime expiresAt) {
+        public boolean isReservedAt(LocalDateTime now) {
+            return userId != null && (expiresAt == null || expiresAt.isAfter(now));
+        }
+    }
+
+    public List<Seat> lockSeats(long sessionId) {
+        // 첫 입장에만 여섯 행이 생성된다. 기존 회차에도 같은 경로를 사용한다.
+        db.sql("""
+                insert into session_entry_seats(session_id, seat_no)
+                values (:id, 1), (:id, 2), (:id, 3), (:id, 4), (:id, 5), (:id, 6)
+                on duplicate key update seat_no = session_entry_seats.seat_no
+                """).param("id", sessionId).update();
+        return db.sql("""
+                select seat_no, user_id, device_id, reservation_id, expires_at from session_entry_seats
+                where session_id = ? and seat_no between 1 and 6 order by seat_no for update
+                """).param(sessionId).query((row, index) -> new Seat(
+                row.getInt("seat_no"), row.getObject("user_id", Long.class),
+                parseUuid(row.getString("device_id")), parseUuid(row.getString("reservation_id")),
+                row.getObject("expires_at", LocalDateTime.class))).list();
+    }
+
+    private static UUID parseUuid(String text) {
+        return text == null ? null : UUID.fromString(text);
+    }
+
+    public LocalDateTime nowUtc() {
+        return db.sql("select utc_timestamp(6)").query(LocalDateTime.class).single();
+    }
+
+    public void reserve(long sessionId, int seatNo, long userId, UUID deviceId, UUID reservationId,
+                        LocalDateTime expiresAt) {
+        db.sql("""
+                update session_entry_seats set user_id=?, device_id=?, reservation_id=?, expires_at=?
+                where session_id=? and seat_no=?
+                """).params(userId, deviceId.toString(), reservationId.toString(), expiresAt, sessionId, seatNo).update();
+    }
+
+    public boolean release(long sessionId, long userId, UUID reservationId) {
+        // 입장·회차 종료와 같은 순서로 회차를 먼저 잠근다. 탈퇴한 회원의 자리도 해제할 수 있다.
+        if (db.sql("select id from study_sessions where id=? for update").param(sessionId)
+                .query(Long.class).optional().isEmpty()) {
+            return false;
+        }
+        return db.sql("""
+                update session_entry_seats set user_id=null, device_id=null, reservation_id=null, expires_at=null
+                where session_id=? and user_id=? and reservation_id=?
+                """).params(sessionId, userId, reservationId.toString()).update() == 1;
+    }
+
+    public boolean confirm(long sessionId, long userId, UUID reservationId) {
+        int confirmed = db.sql("""
+                update session_entry_seats set expires_at=null
+                where session_id=? and user_id=? and reservation_id=? and expires_at > utc_timestamp(6)
+                """).params(sessionId, userId, reservationId.toString()).update();
+        if (confirmed == 1) {
+            return true;
+        }
+        return db.sql("""
+                select 1 from session_entry_seats
+                where session_id=? and user_id=? and reservation_id=? and expires_at is null for share
+                """).params(sessionId, userId, reservationId.toString()).query(Integer.class).optional().isPresent();
+    }
+
+    public void clear(long sessionId) {
+        db.sql("delete from session_entry_seats where session_id=?").param(sessionId).update();
+    }
+}

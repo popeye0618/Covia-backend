@@ -44,6 +44,17 @@ public class StudySessionRepository implements StudyActivity {
                 .query(SessionHeaderOut.class).optional().orElseThrow(SessionErrorCode.MISSING::failure);
     }
 
+    public SessionHeaderOut lockHeader(long studyId, long sessionId) {
+        return db.sql(HEADER_BY_ID + " for update").params(studyId, sessionId)
+                .query(SessionHeaderOut.class).optional().orElseThrow(SessionErrorCode.MISSING::failure);
+    }
+
+    public boolean isEntryBanned(long sessionId, long userId) {
+        // 입장 트랜잭션이 먼저 시작됐더라도 그 뒤에 커밋된 강퇴 기록까지 확인한다.
+        return db.sql("select 1 from session_entry_bans where session_id=? and user_id=? for share")
+                .params(sessionId, userId).query(Integer.class).optional().isPresent();
+    }
+
     @Override
     public void requireNoLiveSession(long studyId) {
         var live = db.sql("select session_no from study_sessions where study_id=? and live_slot=1 for update")
