@@ -139,5 +139,24 @@ class StudyMigrationIntegrationTest {
         sessions.validate();
         assertThat(db.queryForList("select id, leader_user_id, leader_version, closed_at from studies order by id")).isEqualTo(studyRows);
         assertThat(db.queryForObject("select count(*) from study_sessions", Integer.class)).isZero();
+
+        db.update("""
+                insert into study_sessions(id, study_id, session_no, creator_id, request_id, request_hash, title, goal)
+                values (701, 102, 1, 1, uuid(), repeat('a',64), '기존 회차', '준비')
+                """);
+        var entryBans = Flyway.configure().dataSource(source).target("16").load();
+        entryBans.migrate();
+        entryBans.validate();
+        assertThat(db.queryForObject("select title from study_sessions where id=701", String.class)).isEqualTo("기존 회차");
+        assertThat(db.queryForObject("select count(*) from session_entry_bans", Integer.class)).isZero();
+
+        db.update("update study_sessions set status='IN_PROGRESS', started_at=utc_timestamp(6) where id=701");
+        db.update("insert into session_entry_bans(session_id, user_id) values (701, 2)");
+        var entrySeats = Flyway.configure().dataSource(source).target("17").load();
+        entrySeats.migrate();
+        entrySeats.validate();
+        assertThat(db.queryForObject("select status from study_sessions where id=701", String.class)).isEqualTo("IN_PROGRESS");
+        assertThat(db.queryForObject("select user_id from session_entry_bans where session_id=701", Long.class)).isEqualTo(2L);
+        assertThat(db.queryForObject("select count(*) from session_entry_seats", Integer.class)).isZero();
     }
 }

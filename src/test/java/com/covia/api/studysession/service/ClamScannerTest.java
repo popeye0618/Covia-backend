@@ -1,13 +1,16 @@
-package com.covia.api.studysession;
+package com.covia.api.studysession.service;
 
 import com.covia.api.global.error.BizException;
+import com.covia.api.studysession.error.SessionErrorCode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockMultipartFile;
+
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.*;
+
 import static org.assertj.core.api.Assertions.*;
 
 class ClamScannerTest {
@@ -33,7 +36,7 @@ class ClamScannerTest {
                 var upload=new MockMultipartFile("file","notes.txt","text/plain",file);
                 if(reply.equals("stream: OK")) scanner.scan(upload);
                 else assertThatThrownBy(()->scanner.scan(upload)).isInstanceOfSatisfying(BizException.class,
-                        ex->assertThat(ex.getErrorCode()).isEqualTo(reply.endsWith(" FOUND")?SessionError.INFECTED:SessionError.FILE_UNAVAILABLE));
+                        ex->assertThat(ex.getErrorCode()).isEqualTo(reply.endsWith(" FOUND")?SessionErrorCode.INFECTED:SessionErrorCode.FILE_UNAVAILABLE));
                 protocol.get(5,TimeUnit.SECONDS);
             } finally { scanner.close(); }
         }

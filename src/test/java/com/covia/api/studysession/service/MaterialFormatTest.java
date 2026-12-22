@@ -1,14 +1,17 @@
-package com.covia.api.studysession;
+package com.covia.api.studysession.service;
 
 import com.covia.api.global.error.BizException;
+import com.covia.api.studysession.error.SessionErrorCode;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockMultipartFile;
-import javax.imageio.ImageIO;
+
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
+import javax.imageio.ImageIO;
+
 import static org.assertj.core.api.Assertions.*;
 
 class MaterialFormatTest {
@@ -45,7 +48,7 @@ class MaterialFormatTest {
     }
     private void rejects(String name, byte[] bytes) {
         assertThatThrownBy(()->inspect(name,bytes)).isInstanceOfSatisfying(BizException.class,
-                ex->assertThat(ex.getErrorCode()).isEqualTo(SessionError.BAD_FILE));
+                ex->assertThat(ex.getErrorCode()).isEqualTo(SessionErrorCode.BAD_FILE));
     }
     private byte[] office(boolean word) throws Exception {
         String main = word ? "word/document.xml" : "ppt/presentation.xml";

@@ -5,25 +5,60 @@ import com.covia.api.global.error.BizException;
 import com.covia.api.study.dto.*;
 import com.covia.api.study.enums.*;
 import com.covia.api.study.error.StudyErrorCode;
+import com.covia.api.study.repository.StudyRepository;
 import com.covia.api.study.service.StudyService;
+import com.covia.api.studysession.dto.AnswerUpdateIn;
+import com.covia.api.studysession.dto.CommonTaskCheckIn;
+import com.covia.api.studysession.dto.CommonTaskCreateIn;
+import com.covia.api.studysession.dto.CommonTaskUpdateIn;
+import com.covia.api.studysession.dto.DiscussionTextIn;
+import com.covia.api.studysession.dto.MaterialLinkCreateIn;
+import com.covia.api.studysession.dto.PersonalTaskCreateIn;
+import com.covia.api.studysession.dto.PersonalTaskUpdateIn;
+import com.covia.api.studysession.dto.QuestionUpdateIn;
+import com.covia.api.studysession.dto.SessionCreateIn;
+import com.covia.api.studysession.dto.SessionDetailOut;
+import com.covia.api.studysession.dto.SessionHeaderOut;
+import com.covia.api.studysession.dto.SessionPlanUpdateIn;
+import com.covia.api.studysession.dto.SessionPresentation;
+import com.covia.api.studysession.dto.SessionSeatDecision;
+import com.covia.api.studysession.enums.CheckPolicy;
+import com.covia.api.studysession.enums.QuestionState;
+import com.covia.api.studysession.enums.RecordingMode;
+import com.covia.api.studysession.error.SessionErrorCode;
+import com.covia.api.studysession.repository.MaterialBucket;
+import com.covia.api.studysession.service.ClamScanner;
+import com.covia.api.studysession.service.DiscussionService;
+import com.covia.api.studysession.service.MaterialFileService;
+import com.covia.api.studysession.service.MaterialService;
+import com.covia.api.studysession.service.PreparationService;
+import com.covia.api.studysession.service.SessionLiveEntryService;
+import com.covia.api.studysession.service.SessionService;
 import com.covia.api.user.api.UserRegistration;
 import com.covia.api.user.api.login.dto.LoginAccount;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.WebApplicationContext;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
-import static com.covia.api.studysession.SessionInput.*;
-import static com.covia.api.studysession.SessionView.Status.*;
+
 import static com.covia.api.study.enums.StudyAction.*;
+import static com.covia.api.studysession.enums.SessionStatus.*;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.*;
@@ -36,17 +71,21 @@ class StudySessionIntegrationTest {
     @Autowired JdbcTemplate db;
     @Autowired StudyService studies;
     @Autowired SessionService sessions;
+    @Autowired SessionLiveEntryService liveEntry;
+    @Autowired TransactionTemplate transactions;
+    @MockitoSpyBean StudyRepository studyRows;
     @Autowired PreparationService prep;
     @Autowired DiscussionService discussion;
-    @Autowired MaterialRecords materials;
-    @Autowired MaterialFiles files;
+    @Autowired MaterialService materials;
+    @Autowired MaterialFileService files;
     @Autowired UserRegistration registration;
     @Autowired WebApplicationContext web;
     @MockitoBean MaterialBucket bucket;
     @MockitoBean ClamScanner scanner;
     private MockMvc mvc;
     private long leader, member, outsider, study;
-    private static final Create EMPTY = new Create("첫 회차","목표",null,null,null,null);
+    private final List<Long> extraMembers = new ArrayList<>();
+    private static final SessionCreateIn EMPTY = new SessionCreateIn("첫 회차","목표",null,null,null,null);
 
     @BeforeEach void fixture() {
         mvc = MockMvcBuilders.webAppContextSetup(web).apply(springSecurity()).build();
@@ -56,7 +95,17 @@ class StudySessionIntegrationTest {
     }
     private long register(String name) { return registration.registerEmail(UUID.randomUUID()+"@example.test","{noop}fixture",name); }
     private long create() { return sessions.create(member,study,UUID.randomUUID(),EMPTY).id(); }
-    private SessionView.Detail detail(long id) { return sessions.detail(member,study,id); }
+    private long addMember() {
+        long id = register("참가자");
+        extraMembers.add(id);
+        db.update("insert into study_members(study_id,user_id) values (?,?)", study, id);
+        return id;
+    }
+
+    private SessionSeatDecision.Reserved reserve(long userId, long session, UUID device) {
+        return (SessionSeatDecision.Reserved) liveEntry.join(userId, study, session, false, device, null);
+    }
+    private SessionDetailOut detail(long id) { return sessions.detail(member,study,id); }
     private void restrict(StudyAction action) {
         studies.updatePermissions(leader, study, new StudyPermissionsUpdateIn(Map.of(action, PermissionScope.LEADER_ONLY)));
     }
@@ -71,7 +120,9 @@ class StudySessionIntegrationTest {
                 """, String.class, study);
         db.update("delete from studies where created_by_user_id=?",leader);
         for (var key : published) db.update("delete from session_file_objects where object_key=? and material_id is null",key);
-        for (long id : List.of(leader,member,outsider)) {
+        var accounts = new ArrayList<>(List.of(leader, member, outsider));
+        accounts.addAll(extraMembers);
+        for (long id : accounts) {
             db.update("delete from auth_identities where user_id=?",id);
             db.update("delete from users where id=?",id);
         }
@@ -79,18 +130,18 @@ class StudySessionIntegrationTest {
 
     @Test void creationIsAtomicNumberedAndRetryable() {
         var key = UUID.randomUUID();
-        var in = new Create("제목","목표",null,null,List.of(new Common("공통",null)),List.of(new Personal(leader,"배정")));
+        var in = new SessionCreateIn("제목","목표",null,null,List.of(new CommonTaskCreateIn("공통",null)),List.of(new PersonalTaskCreateIn(leader,"배정")));
         var first = sessions.create(member, study, key, in);
         assertThat(sessions.create(member, study, key, in)).isEqualTo(first);
-        fails(()->sessions.create(member,study,key,EMPTY),SessionError.REQUEST_REUSED);
+        fails(()->sessions.create(member,study,key,EMPTY),SessionErrorCode.REQUEST_REUSED);
         assertThat(detail(first.id()).personalTasks()).singleElement().satisfies(t -> {
             assertThat(t.ownerId()).isEqualTo(leader); assertThat(t.createdBy()).isEqualTo(member);
         });
         restrict(SET_COMMON_TASK);
-        fails(()->sessions.create(member,study,UUID.randomUUID(),in),SessionError.DENIED);
+        fails(()->sessions.create(member,study,UUID.randomUUID(),in),SessionErrorCode.DENIED);
         assertThat(sessions.list(member,study)).hasSize(1);
         create();
-        assertThat(sessions.list(member,study)).extracting(SessionView.Header::sessionNo).containsExactly(1,2);
+        assertThat(sessions.list(member,study)).extracting(SessionHeaderOut::sessionNo).containsExactly(1,2);
         fails(()->sessions.list(outsider,study),StudyErrorCode.STUDY_NOT_FOUND);
     }
 
@@ -105,74 +156,74 @@ class StudySessionIntegrationTest {
         mvc.perform(post(path+"/start").with(who).with(csrf())).andExpect(status().isForbidden());
         mvc.perform(get(path).with(who)).andExpect(status().isOk()).andExpect(jsonPath("$.data.session.title").value("첫 회차"));
         long anotherStudy = studies.create(leader,new StudyCreateIn("다른 스터디","별도 목표",null,null)).id();
-        fails(()->sessions.detail(leader,anotherStudy,id),SessionError.MISSING);
+        fails(()->sessions.detail(leader,anotherStudy,id),SessionErrorCode.MISSING);
         studies.leave(member,study);
         mvc.perform(get(path).with(who)).andExpect(status().isNotFound());
     }
 
     @Test void editingCommonPreparationRequiresExplicitCheckPolicyAndPreservesOwnership() {
         long s=create();
-        prep.addCommon(member,study,s,new Common("읽기","읽기"));
+        prep.addCommon(member,study,s,new CommonTaskCreateIn("읽기","읽기"));
         var task=detail(s).commonTasks().getFirst();
-        prep.check(member,study,s,task.id(),new Check(true,0L));
-        prep.check(leader,study,s,task.id(),new Check(true,0L));
-        fails(()->prep.editCommon(leader,study,s,task.id(),new CommonEdit(0L,"바꿈",null,null)),SessionError.CHECK_CHOICE);
-        prep.editCommon(member,study,s,task.id(),new CommonEdit(0L,"유지",null,CheckPolicy.KEEP));
+        prep.check(member,study,s,task.id(),new CommonTaskCheckIn(true,0L));
+        prep.check(leader,study,s,task.id(),new CommonTaskCheckIn(true,0L));
+        fails(()->prep.editCommon(leader,study,s,task.id(),new CommonTaskUpdateIn(0L,"바꿈",null,null)),SessionErrorCode.CHECK_CHOICE);
+        prep.editCommon(member,study,s,task.id(),new CommonTaskUpdateIn(0L,"유지",null,CheckPolicy.KEEP));
         assertThat(detail(s).commonTasks().getFirst().checkedBy()).containsExactlyInAnyOrder(member,leader);
-        prep.editCommon(leader,study,s,task.id(),new CommonEdit(1L,"해제",null,CheckPolicy.RESET));
-        fails(()->prep.check(member,study,s,task.id(),new Check(true,1L)),SessionError.STALE);
+        prep.editCommon(leader,study,s,task.id(),new CommonTaskUpdateIn(1L,"해제",null,CheckPolicy.RESET));
+        fails(()->prep.check(member,study,s,task.id(),new CommonTaskCheckIn(true,1L)),SessionErrorCode.STALE);
         assertThat(detail(s).commonTasks().getFirst().checkedBy()).isEmpty();
         restrict(ASSIGN_PERSONAL_TASK);
-        fails(()->prep.addPersonal(member,study,s,new Personal(leader,"타인")),SessionError.DENIED);
-        prep.addPersonal(member,study,s,new Personal(null,"자기 준비"));
-        prep.addPersonal(leader,study,s,new Personal(member,"배정"));
+        fails(()->prep.addPersonal(member,study,s,new PersonalTaskCreateIn(leader,"타인")),SessionErrorCode.DENIED);
+        prep.addPersonal(member,study,s,new PersonalTaskCreateIn(null,"자기 준비"));
+        prep.addPersonal(leader,study,s,new PersonalTaskCreateIn(member,"배정"));
         var personal=detail(s).personalTasks().getLast();
-        fails(()->prep.removePersonal(leader,study,s,personal.id(),0),SessionError.DENIED);
-        prep.editPersonal(member,study,s,personal.id(),new PersonalEdit(0L,"수정"));
-        fails(()->prep.editPersonal(member,study,s,personal.id(),new PersonalEdit(0L,"오래된 화면")),SessionError.STALE);
+        fails(()->prep.removePersonal(leader,study,s,personal.id(),0),SessionErrorCode.DENIED);
+        prep.editPersonal(member,study,s,personal.id(),new PersonalTaskUpdateIn(0L,"수정"));
+        fails(()->prep.editPersonal(member,study,s,personal.id(),new PersonalTaskUpdateIn(0L,"오래된 화면")),SessionErrorCode.STALE);
         prep.removePersonal(member,study,s,personal.id(),1);
     }
 
     @Test void questionsRetainEndSnapshotAndAuthorRights() {
         long s=create();
-        sessions.edit(member,study,s,new Plan(0L,"회차","목표",null,null,Recording.AUDIO,
-                List.of(new Presentation(member,"발표 B"),new Presentation(leader,"발표 A"))));
-        assertThat(detail(s).presentations()).extracting(Presentation::presenterId).containsExactly(member,leader);
-        discussion.ask(member,study,s,new Text("처음 질문"));
+        sessions.edit(member,study,s,new SessionPlanUpdateIn(0L,"회차","목표",null,null,RecordingMode.AUDIO,
+                List.of(new SessionPresentation(member,"발표 B"),new SessionPresentation(leader,"발표 A"))));
+        assertThat(detail(s).presentations()).extracting(SessionPresentation::presenterId).containsExactly(member,leader);
+        discussion.ask(member,study,s,new DiscussionTextIn("처음 질문"));
         long q=detail(s).questions().getFirst().id();
-        discussion.answer(leader,study,s,q,new Text("당시 답변"));
+        discussion.answer(leader,study,s,q,new DiscussionTextIn("당시 답변"));
         long a=detail(s).questions().getFirst().answers().getFirst().id();
-        fails(()->discussion.removeAnswer(member,study,s,q,a,0),SessionError.DENIED);
-        fails(()->discussion.update(leader,study,s,q,new QuestionEdit(0L,"처음 질문",QuestionState.RESOLVED,null)),SessionError.DENIED);
+        fails(()->discussion.removeAnswer(member,study,s,q,a,0),SessionErrorCode.DENIED);
+        fails(()->discussion.update(leader,study,s,q,new QuestionUpdateIn(0L,"처음 질문",QuestionState.RESOLVED,null)),SessionErrorCode.DENIED);
         sessions.start(member,study,s);
-        fails(()->discussion.answer(member,study,s,q,new Text("화상 전")),SessionError.PHASE);
-        fails(()->prep.addPersonal(member,study,s,new Personal(null,"진행 중")),SessionError.PHASE);
-        fails(()->studies.close(leader,study,0),SessionError.ALREADY_LIVE);
+        fails(()->discussion.answer(member,study,s,q,new DiscussionTextIn("화상 전")),SessionErrorCode.PHASE);
+        fails(()->prep.addPersonal(member,study,s,new PersonalTaskCreateIn(null,"진행 중")),SessionErrorCode.PHASE);
+        fails(()->studies.close(leader,study,0),SessionErrorCode.ALREADY_LIVE);
         restrict(END_SESSION);
-        fails(()->sessions.end(member,study,s),SessionError.DENIED);
+        fails(()->sessions.end(member,study,s),SessionErrorCode.DENIED);
         var end=sessions.end(leader,study,s);
-        discussion.update(member,study,s,q,new QuestionEdit(0L,"지금 질문",QuestionState.RESOLVED,"선택적 요약"));
-        discussion.editAnswer(leader,study,s,q,a,new AnswerEdit(0L,"현재 답변"));
+        discussion.update(member,study,s,q,new QuestionUpdateIn(0L,"지금 질문",QuestionState.RESOLVED,"선택적 요약"));
+        discussion.editAnswer(leader,study,s,q,a,new AnswerUpdateIn(0L,"현재 답변"));
         assertThat(sessions.end(leader,study,s).endedAt()).isEqualTo(end.endedAt());
         assertThat(db.queryForObject("select ended_questions from study_sessions where id=?",String.class,s))
                 .contains("당시 답변","처음 질문","PENDING").doesNotContain("지금 질문","현재 답변");
-        fails(()->sessions.start(leader,study,s),SessionError.PHASE);
+        fails(()->sessions.start(leader,study,s),SessionErrorCode.PHASE);
         studies.close(leader,study,0);
         assertThat(detail(s).questions().getFirst().state()).isEqualTo(QuestionState.RESOLVED);
-        fails(()->discussion.ask(member,study,s,new Text("닫힘")),StudyErrorCode.STUDY_CLOSED);
+        fails(()->discussion.ask(member,study,s,new DiscussionTextIn("닫힘")),StudyErrorCode.STUDY_CLOSED);
     }
 
     @Test void concurrentStartsAndClosureHaveOneWinner() throws Exception {
         long a=create(), b=create();
         var results=race(()->sessions.start(member,study,a),()->sessions.start(leader,study,b));
-        assertThat(results).containsExactlyInAnyOrder("OK",SessionError.ALREADY_LIVE.getCode());
+        assertThat(results).containsExactlyInAnyOrder("OK",SessionErrorCode.ALREADY_LIVE.getCode());
         var live=sessions.list(leader,study).getFirst();
         assertThat(live.status()).isEqualTo(IN_PROGRESS);
         sessions.end(leader,study,live.id());
         var next=live.id()==a ? b : a;
         results=race(()->sessions.start(member,study,next),()->studies.close(leader,study,0));
         assertThat(results).contains("OK");
-        assertThat(results).containsAnyOf(SessionError.ALREADY_LIVE.getCode(),StudyErrorCode.STUDY_CLOSED.getCode());
+        assertThat(results).containsAnyOf(SessionErrorCode.ALREADY_LIVE.getCode(),StudyErrorCode.STUDY_CLOSED.getCode());
         assertThat(studies.detail(member,study).closedAt()!=null && detail(next).session().status()==IN_PROGRESS).isFalse();
     }
 
@@ -180,16 +231,208 @@ class StudySessionIntegrationTest {
         UUID key=UUID.randomUUID();
         assertThat(race(()->sessions.create(member,study,key,EMPTY),()->sessions.create(member,study,key,EMPTY))).containsOnly("OK");
         assertThat(race(this::create,()->sessions.create(leader,study,UUID.randomUUID(),EMPTY))).containsOnly("OK");
-        assertThat(sessions.list(member,study)).extracting(SessionView.Header::sessionNo).containsExactly(1,2,3);
+        assertThat(sessions.list(member,study)).extracting(SessionHeaderOut::sessionNo).containsExactly(1,2,3);
+    }
+
+    @Test
+    void lastSeatGoesToOnlyOneMemberAndAFullRoomStillAllowsItsOwnDeviceToSwitch() throws Exception {
+        long session = create();
+        sessions.start(leader, study, session);
+        var device = UUID.randomUUID();
+        var original = reserve(member, session, device);
+        for (int i = 0; i < 4; i++) {
+            reserve(addMember(), session, UUID.randomUUID());
+        }
+        long first = addMember();
+        long second = addMember();
+        var results = race(() -> reserve(first, session, UUID.randomUUID()),
+                () -> reserve(second, session, UUID.randomUUID()));
+        assertThat(results).containsExactlyInAnyOrder("OK", SessionErrorCode.ROOM_FULL.getCode());
+        assertThat(reserve(member, session, device)).isEqualTo(original);
+
+        var newDevice = UUID.randomUUID();
+        assertThat(liveEntry.join(member, study, session, false, newDevice, null))
+                .isEqualTo(new SessionSeatDecision.SwitchRequired(original.reservationId()));
+        var replacement = (SessionSeatDecision.Reserved) liveEntry.join(
+                member, study, session, false, newDevice, original.reservationId());
+        assertThat(replacement.reservationId()).isNotEqualTo(original.reservationId());
+        assertThat(db.queryForObject("""
+                select count(*) from session_entry_seats where session_id=? and user_id is not null
+                """, Integer.class, session)).isEqualTo(6);
+
+        assertThat(liveEntry.releaseReservation(member, session, replacement.reservationId())).isTrue();
+        reserve(results.getFirst().equals("OK") ? second : first, session, UUID.randomUUID());
+    }
+
+    @Test
+    void concurrentSameDeviceRetriesReturnTheSameReservation() throws Exception {
+        long session = create();
+        sessions.start(leader, study, session);
+        var device = UUID.randomUUID();
+        var reservations = new ConcurrentLinkedQueue<SessionSeatDecision.Reserved>();
+        Runnable request = () -> reservations.add(reserve(member, session, device));
+        assertThat(race(request, request)).containsOnly("OK");
+        assertThat(reservations).hasSize(2).containsOnly(reservations.element());
+    }
+
+    @Test
+    void firstReservationsInDifferentStudiesAreIndependent() throws Exception {
+        long secondStudy = studies.create(leader, new StudyCreateIn("다른 스터디", "연습", null, Map.of())).id();
+        long first = create();
+        long second = sessions.create(leader, secondStudy, UUID.randomUUID(), EMPTY).id();
+        sessions.start(leader, study, first);
+        sessions.start(leader, secondStudy, second);
+        var device = UUID.randomUUID();
+        assertThat(race(() -> reserve(member, first, device),
+                () -> liveEntry.join(leader, secondStudy, second, false, device, null))).containsOnly("OK");
+        assertThat(liveEntry.join(leader, study, first, false, UUID.randomUUID(), null))
+                .isInstanceOf(SessionSeatDecision.Reserved.class);
+    }
+
+    @Test
+    void ineligibleRequestsDoNotReserveASeat() {
+        long session = create();
+        sessions.edit(leader, study, session, new SessionPlanUpdateIn(0L, "회차", "목표", null, null,
+                RecordingMode.AUDIO, List.of()));
+        var device = UUID.randomUUID();
+        fails(() -> liveEntry.join(member, study, session, true, device, null), SessionErrorCode.PHASE);
+        sessions.start(leader, study, session);
+        fails(() -> liveEntry.join(outsider, study, session, true, device, null), StudyErrorCode.STUDY_NOT_FOUND);
+        fails(() -> liveEntry.join(member, study, session, false, device, null), SessionErrorCode.RECORDING_CONSENT_REQUIRED);
+        db.update("insert into session_entry_bans(session_id, user_id) values (?,?)", session, member);
+        fails(() -> liveEntry.join(member, study, session, true, device, null), SessionErrorCode.ENTRY_BANNED);
+        assertThat(db.queryForObject("select count(*) from session_entry_seats where session_id=?", Integer.class, session)).isZero();
+    }
+
+    @Test
+    void anEarlierTransactionSnapshotCannotReviveAnEndedRoom() {
+        long session = create();
+        sessions.start(leader, study, session);
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            fails(() -> transactions.executeWithoutResult(status -> {
+                assertThat(detail(session).session().status()).isEqualTo(IN_PROGRESS);
+                CompletableFuture.runAsync(() -> sessions.end(leader, study, session), worker)
+                        .orTimeout(10, TimeUnit.SECONDS).join();
+                reserve(member, session, UUID.randomUUID());
+            }), SessionErrorCode.PHASE);
+        }
+        assertThat(db.queryForObject("select count(*) from session_entry_seats where session_id=?", Integer.class, session)).isZero();
+    }
+
+    @Test
+    void onlyTheConfirmedReservationCanBeReplacedAndLateEventsCannotReleaseItsSuccessor() {
+        long session = create();
+        sessions.start(leader, study, session);
+        var originalDevice = UUID.randomUUID();
+        var original = reserve(member, session, originalDevice);
+        assertThat(liveEntry.confirmReservation(member, study, session, original.reservationId())).isTrue();
+        assertThat(liveEntry.confirmReservation(member, study, session, original.reservationId())).isTrue();
+        assertThat(liveEntry.join(member, study, session, false, originalDevice, null))
+                .isEqualTo(new SessionSeatDecision.Connected(original.reservationId()));
+
+        var nextDevice = UUID.randomUUID();
+        var challenge = (SessionSeatDecision.SwitchRequired) liveEntry.join(member, study, session, false, nextDevice, null);
+        var next = (SessionSeatDecision.Reserved) liveEntry.join(member, study, session, false, nextDevice, challenge.currentReservationId());
+        assertThat(liveEntry.join(member, study, session, false, nextDevice, challenge.currentReservationId())).isEqualTo(next);
+        assertThat(liveEntry.join(member, study, session, false, UUID.randomUUID(), original.reservationId()))
+                .isEqualTo(new SessionSeatDecision.SwitchRequired(next.reservationId()));
+        assertThat(liveEntry.confirmReservation(member, study, session, original.reservationId())).isFalse();
+        assertThat(liveEntry.releaseReservation(member, session, original.reservationId())).isFalse();
+        assertThat(liveEntry.releaseReservation(leader, session, next.reservationId())).isFalse();
+        assertThat(reserve(member, session, nextDevice)).isEqualTo(next);
+        assertThat(liveEntry.releaseReservation(member, session, next.reservationId())).isTrue();
+        assertThat(liveEntry.releaseReservation(member, session, next.reservationId())).isFalse();
+        fails(() -> liveEntry.join(member, study, session, false, UUID.randomUUID(), next.reservationId()),
+                SessionErrorCode.RESERVATION_EXPIRED);
+    }
+
+    @Test
+    void anExpiredPendingSeatCanBeReusedAndEndingTheSessionReleasesAllSeats() {
+        long session = create();
+        sessions.start(leader, study, session);
+        var pending = reserve(member, session, UUID.randomUUID());
+        for (int i = 0; i < 5; i++) {
+            var user = addMember();
+            var reserved = reserve(user, session, UUID.randomUUID());
+            assertThat(liveEntry.confirmReservation(user, study, session, reserved.reservationId())).isTrue();
+        }
+        long waiting = addMember();
+        fails(() -> reserve(waiting, session, UUID.randomUUID()), SessionErrorCode.ROOM_FULL);
+        db.update("update session_entry_seats set expires_at=utc_timestamp(6) where session_id=? and user_id=?",
+                session, member);
+        assertThat(liveEntry.confirmReservation(member, study, session, pending.reservationId())).isFalse();
+        var acquired = reserve(waiting, session, UUID.randomUUID());
+        assertThat(liveEntry.releaseReservation(member, session, pending.reservationId())).isFalse();
+        assertThat(liveEntry.confirmReservation(waiting, study, session, acquired.reservationId())).isTrue();
+        sessions.end(leader, study, session);
+        assertThat(db.queryForObject("select count(*) from session_entry_seats where session_id=?", Integer.class, session)).isZero();
+        assertThat(liveEntry.confirmReservation(waiting, study, session, acquired.reservationId())).isFalse();
+    }
+
+    @Test
+    void entryBanBlocksOnlyTheBannedMemberInThatSession() {
+        long otherMember = outsider;
+        db.update("insert into study_members(study_id, user_id) values (?, ?)", study, otherMember);
+        long session = create();
+        sessions.start(leader, study, session);
+        var reserved = reserve(member, session, UUID.randomUUID());
+        db.update("insert into session_entry_bans(session_id, user_id) values (?, ?)", session, member);
+
+        fails(() -> liveEntry.join(member, study, session, false, UUID.randomUUID(), null), SessionErrorCode.ENTRY_BANNED);
+        fails(() -> liveEntry.join(member, study, session, true, UUID.randomUUID(), null), SessionErrorCode.ENTRY_BANNED);
+        fails(() -> liveEntry.confirmReservation(member, study, session, reserved.reservationId()), SessionErrorCode.ENTRY_BANNED);
+        liveEntry.join(otherMember, study, session, false, UUID.randomUUID(), null);
+        assertThat(studies.detail(member, study).myRole()).isEqualTo(StudyRole.MEMBER);
+
+        sessions.end(leader, study, session);
+        long nextSession = create();
+        sessions.start(leader, study, nextSession);
+        liveEntry.join(member, study, nextSession, false, UUID.randomUUID(), null);
+    }
+
+    @Test
+    void joinSeesBanCommittedAfterItsFirstRead() {
+        long session = create();
+        sessions.start(leader, study, session);
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            fails(() -> transactions.executeWithoutResult(status -> {
+                assertThat(db.queryForObject(
+                        "select count(*) from session_entry_bans where session_id=? and user_id=?",
+                        Integer.class, session, member)).isZero();
+                CompletableFuture.runAsync(() -> db.update(
+                        "insert into session_entry_bans(session_id, user_id) values (?, ?)", session, member), worker)
+                        .orTimeout(10, TimeUnit.SECONDS).join();
+                liveEntry.join(member, study, session, false, UUID.randomUUID(), null);
+            }), SessionErrorCode.ENTRY_BANNED);
+        }
+    }
+
+    @Test
+    void joinWaitingForStudyLockSeesCommittedSessionEnd() throws Exception {
+        long session = create();
+        sessions.start(leader, study, session);
+
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var entryAttempt = transactions.execute(status -> {
+                sessions.end(leader, study, session);
+                clearInvocations(studyRows);
+                var pending = worker.submit(() ->
+                        fails(() -> liveEntry.join(member, study, session, false, UUID.randomUUID(), null), SessionErrorCode.PHASE));
+                // 입장 요청이 같은 스터디의 잠금에 도달한 뒤 종료 트랜잭션을 커밋한다.
+                verify(studyRows, timeout(10_000)).findAvailableForUpdate(study);
+                return pending;
+            });
+            entryAttempt.get(10, TimeUnit.SECONDS);
+        }
     }
 
     @Test void delegatedOperatorsCanCreateAndClosedStudyKeepsDraftsReadOnly() {
         studies.updatePermissions(leader, study, new StudyPermissionsUpdateIn(Map.of(CREATE_SESSION, PermissionScope.LEADER_AND_OPERATORS)));
-        fails(this::create,SessionError.DENIED);
+        fails(this::create,SessionErrorCode.DENIED);
         studies.updateMemberRole(leader,study,member,StudyRole.OPERATOR);
         long s=create();
         studies.updateMemberRole(leader,study,member,StudyRole.MEMBER);
-        fails(this::create,SessionError.DENIED);
+        fails(this::create,SessionErrorCode.DENIED);
         studies.close(leader,study,0);
         assertThat(detail(s).session().status()).isEqualTo(PREPARING);
         fails(()->sessions.start(leader,study,s),StudyErrorCode.STUDY_CLOSED);
@@ -210,17 +453,17 @@ class StudySessionIntegrationTest {
 
     @Test void materialsInheritTargetRightsAndScopeDownloads() {
         long s=create();
-        prep.addCommon(member,study,s,new Common("과제",null));
+        prep.addCommon(member,study,s,new CommonTaskCreateIn("과제",null));
         long task=detail(s).commonTasks().getFirst().id();
         restrict(EDIT_SESSION);
-        fails(()->materials.link(member,study,s,new Link(null,"공용","https://example.com")),SessionError.DENIED);
-        materials.link(member,study,s,new Link(task,"읽기","https://example.com"));
-        fails(()->materials.link(leader,study,s,new Link(null,"잘못된 링크","file:///tmp")),SessionError.BAD_LINK);
+        fails(()->materials.link(member,study,s,new MaterialLinkCreateIn(null,"공용","https://example.com")),SessionErrorCode.DENIED);
+        materials.link(member,study,s,new MaterialLinkCreateIn(task,"읽기","https://example.com"));
+        fails(()->materials.link(leader,study,s,new MaterialLinkCreateIn(null,"잘못된 링크","file:///tmp")),SessionErrorCode.BAD_LINK);
         files.upload(member,study,s,task,null,null,file("guide.txt"));
         var resource=detail(s).materials().getLast();
         assertThat(materials.download(member,study,s,resource.id()).sizeBytes()).isEqualTo(5);
         long otherSession=create();
-        fails(()->materials.download(member,study,otherSession,resource.id()),SessionError.MISSING);
+        fails(()->materials.download(member,study,otherSession,resource.id()),SessionErrorCode.MISSING);
         fails(()->materials.download(outsider,study,s,resource.id()),StudyErrorCode.STUDY_NOT_FOUND);
         prep.removeCommon(leader,study,s,task,0);
         assertThat(detail(s).materials()).isEmpty();
@@ -228,16 +471,46 @@ class StudySessionIntegrationTest {
         verify(bucket,atLeastOnce()).delete(anyString());
     }
 
+    @Test
+    void downloadsAuthorizedFileWithItsOriginalNameAndBytes() throws Exception {
+        long session = create();
+        String filename = "준비 자료.txt";
+        var upload = file(filename);
+        files.upload(member, study, session, null, null, null, upload);
+        long id = detail(session).materials().getFirst().id();
+        String key = materials.download(member, study, session, id).objectKey();
+        when(bucket.get(key)).thenReturn(new ByteArrayInputStream(upload.getBytes()));
+
+        String path = "/api/studies/{study}/sessions/{session}/materials/{id}/download";
+        var nonMember = user(new LoginUserDetails(new LoginAccount(outsider, "outside@example.test", null, "USER", true)));
+        mvc.perform(get(path, study, session, id).with(nonMember))
+                .andExpect(status().isNotFound());
+        verify(bucket, never()).get(anyString());
+
+        var participant = user(new LoginUserDetails(new LoginAccount(member, "member@example.test", null, "USER", true)));
+        var response = mvc.perform(get(path, study, session, id).with(participant))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.APPLICATION_OCTET_STREAM))
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(header().longValue(HttpHeaders.CONTENT_LENGTH, upload.getSize()))
+                .andExpect(content().bytes(upload.getBytes()))
+                .andReturn().getResponse();
+        var disposition = ContentDisposition.parse(response.getHeader(HttpHeaders.CONTENT_DISPOSITION));
+        assertThat(disposition.isAttachment()).isTrue();
+        assertThat(disposition.getFilename()).isEqualTo(filename);
+        verify(bucket).get(key);
+    }
+
     @Test void scanFailureQuotaAndFailedFinalizationLeaveNoSharedFiles() {
         long s=create();
-        doThrow(SessionError.FILE_UNAVAILABLE.failure()).doNothing().when(scanner).scan(any(MultipartFile.class));
-        fails(()->files.upload(member,study,s,null,null,null,file("fail.txt")),SessionError.FILE_UNAVAILABLE);
+        doThrow(SessionErrorCode.FILE_UNAVAILABLE.failure()).doNothing().when(scanner).scan(any(MultipartFile.class));
+        fails(()->files.upload(member,study,s,null,null,null,file("fail.txt")),SessionErrorCode.FILE_UNAVAILABLE);
         assertThat(detail(s).materials()).isEmpty();
         for(int i=0;i<20;i++) files.upload(member,study,s,null,null,null,file("doc"+i+".txt"));
-        fails(()->files.upload(member,study,s,null,null,null,file("extra.txt")),SessionError.FILE_LIMIT);
+        fails(()->files.upload(member,study,s,null,null,null,file("extra.txt")),SessionErrorCode.FILE_LIMIT);
         var old=detail(s).materials().getFirst();
         doAnswer(call->{sessions.start(leader,study,s);return null;}).when(scanner).scan(any());
-        fails(()->files.upload(member,study,s,null,old.id(),old.version(),file("replace.txt")),SessionError.PHASE);
+        fails(()->files.upload(member,study,s,null,old.id(),old.version(),file("replace.txt")),SessionErrorCode.PHASE);
         assertThat(materials.download(member,study,s,old.id()).title()).isEqualTo(old.title());
         verify(bucket,times(21)).put(anyString(),any(),anyLong(),anyString());
         files.cleanObjects();
@@ -261,7 +534,7 @@ class StudySessionIntegrationTest {
         files.cleanObjects();
         verify(bucket).delete(firstKey);
         verify(bucket,never()).delete(newKey);
-        doThrow(SessionError.FILE_UNAVAILABLE.failure()).doNothing().when(bucket).delete(newKey);
+        doThrow(SessionErrorCode.FILE_UNAVAILABLE.failure()).doNothing().when(bucket).delete(newKey);
         db.update("delete from studies where id=?",study);
         files.cleanObjects();
         assertThat(db.queryForObject("select claimed from session_file_objects where object_key=?",Boolean.class,newKey)).isTrue();
@@ -272,6 +545,6 @@ class StudySessionIntegrationTest {
     }
 
     private MockMultipartFile file(String name) {
-        return new MockMultipartFile("file",name,"text/plain","hello".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return new MockMultipartFile("file",name,"text/plain","hello".getBytes(StandardCharsets.UTF_8));
     }
 }
