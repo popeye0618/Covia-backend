@@ -1,15 +1,20 @@
-package com.covia.api.studysession;
+package com.covia.api.studysession.service;
 
+import com.covia.api.studysession.error.SessionErrorCode;
+import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.multipart.MultipartFile;
-import java.io.*;
+
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import jakarta.annotation.PreDestroy;
 
 @Component
 public class ClamScanner {
@@ -36,7 +41,7 @@ public class ClamScanner {
             try { scanStream(file, socket); }
             finally { deadline.cancel(false); }
         } catch (IOException e) {
-            throw SessionError.FILE_UNAVAILABLE.failure();
+            throw SessionErrorCode.FILE_UNAVAILABLE.failure();
         }
     }
 
@@ -57,10 +62,14 @@ public class ClamScanner {
             int b;
             while ((b = reply.read()) > 0 && response.size() < 1024) response.write(b);
             String result = response.toString(StandardCharsets.UTF_8);
-            if (b == 0 && result.equals("stream: OK")) return;
-            if (b == 0 && result.endsWith(" FOUND")) throw SessionError.INFECTED.failure();
+            if (b == 0 && result.equals("stream: OK")) {
+                return;
+            }
+            if (b == 0 && result.endsWith(" FOUND")) {
+                throw SessionErrorCode.INFECTED.failure();
+            }
         }
-        throw SessionError.FILE_UNAVAILABLE.failure();
+        throw SessionErrorCode.FILE_UNAVAILABLE.failure();
     }
 
     @PreDestroy
