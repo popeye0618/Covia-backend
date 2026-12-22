@@ -37,30 +37,35 @@ class PathTest(unittest.TestCase):
 
 class MergeTest(unittest.TestCase):
     def execute(self, ci="success", ai="success", files=(API + "study/A.java",), count=None, merge_fails=False,
-                description="통과", **pull):
-        self.calls = []
-        info = {"number": 7, "state": "open", "draft": False, "base": {"ref": "main"}, "html_url": "u/7",
-                "head": {"sha": SHA, "repo": {"full_name": REPO}}, **pull}
+                description="통과", url=f"https://github.com/{REPO}/pull/7", later=None, runs=None, old=None, **pull):
+        self.calls, self.comments = [], []
+        info = {"number": 7, "state": "open", "draft": False, "base": {"ref": "main"},
+                "head": {"sha": SHA, "repo": {"full_name": REPO}},
+                "changed_files": len(files) if count is None else count, **pull}
+        pulls = [info, {**info, **(later or {})}]
+        runs = [(7, ci)] if runs is None else runs
 
-        def gh(*args, **_):
+        def gh(*args, **kwargs):
             self.calls.append(args)
             path = next((a for a in args if a.startswith("repos/")), "")
             if args[:2] == ("pr", "merge"):
                 if merge_fails:
                     raise RuntimeError("behind")
                 return ""
+            if "--input" in args:
+                self.comments.append((args, json.loads(kwargs["input"])["body"]))
+                return ""
             if "/actions/" in path:
-                return ci
-            if path.endswith("/status"):
-                return json.dumps({"statuses": [{"context": "ai-review", "state": ai, "target_url": "u/7",
+                return json.dumps({"workflow_runs": [{"conclusion": c, "pull_requests": [{"number": n}]}
+                                                     for n, c in runs]})
+            if path.endswith(f"/commits/{SHA}/status"):
+                return json.dumps({"statuses": [{"context": "ai-review", "state": ai, "target_url": url,
                                                  "description": description}] if ai else []})
-            if path.endswith(f"/commits/{SHA}/pulls"):
-                return json.dumps([info])
             if path.endswith("/files"):
                 return "\n".join(json.dumps({"filename": f}) for f in files)
             if path.endswith("/pulls/7"):
-                return str(len(files) if count is None else count)
-            return ""
+                return json.dumps(pulls.pop(0))
+            return old or ""
 
         with mock.patch.object(merge, "gh", gh):
             return merge.main(REPO, SHA)
@@ -71,32 +76,47 @@ class MergeTest(unittest.TestCase):
     def test_merges_the_verified_commit(self):
         self.assertEqual("머지 완료", self.execute())
         call = next(c for c in self.calls if c[:2] == ("pr", "merge"))
+        self.assertEqual("7", call[2])
         self.assertEqual(SHA, call[call.index("--match-head-commit") + 1])
 
     def test_never_merges_without_both_results(self):
-        for ci, ai in (("failure", "success"), ("null", "success"), ("", "success"), ("success", "failure"),
-                       ("success", "pending"), ("success", "error"), ("success", ""), ("skipped", "success")):
+        for ci, ai in (("failure", "success"), (None, "success"), ("skipped", "success"), ("success", "failure"),
+                       ("success", "pending"), ("success", "error"), ("success", "")):
             self.execute(ci=ci, ai=ai)
             self.assertFalse(self.merged(), (ci, ai))
 
+    def test_uses_only_the_ci_run_of_the_reviewed_pull_request(self):
+        self.execute(runs=[(8, "success"), (7, "failure")])
+        self.assertFalse(self.merged())
+        self.execute(runs=[(8, "success")])
+        self.assertFalse(self.merged())
+        self.execute(runs=[(8, "cancelled"), (7, "success"), (7, "failure")])
+        self.assertTrue(self.merged())
+
     def test_never_merges_an_unsuitable_pull_request(self):
-        for change in ({"state": "closed"}, {"draft": True}, {"html_url": "u/8"}, {"base": {"ref": "dev"}},
-                       {"head": {"sha": "new", "repo": {"full_name": REPO}}},
-                       {"head": {"sha": SHA, "repo": {"full_name": "fork/r"}}}, {"head": {"sha": SHA, "repo": None}}):
-            self.assertEqual("대상 없음", self.execute(**change))
-            self.assertFalse(self.merged(), change)
+        changes = ({"state": "closed"}, {"draft": True}, {"base": {"ref": "dev"}},
+                   {"head": {"sha": "new", "repo": {"full_name": REPO}}},
+                   {"head": {"sha": SHA, "repo": {"full_name": "fork/r"}}}, {"head": {"sha": SHA, "repo": None}})
+        for options in (*changes, *({"later": c} for c in changes), {"url": "https://github.com/x/y/pull/7"}, {"url": None}):
+            self.assertEqual("대상 없음", self.execute(**options))
+            self.assertFalse(self.merged(), options)
 
     def test_hands_protected_or_incomplete_changes_to_a_human(self):
         for options in ({"files": (API + "study/A.java", "build.gradle")}, {"count": 3001},
                         {"description": review.HUMAN}):
             self.assertEqual("사람 확인", self.execute(**options))
             self.assertFalse(self.merged())
-            self.assertTrue(any("/issues/7/comments" in " ".join(c) for c in self.calls))
+            self.assertEqual(1, len(self.comments))
+            self.assertIn(SHA[:7], self.comments[0][1])
+
+    def test_updates_the_existing_notice(self):
+        self.execute(files=("build.gradle",), old="11\n12")
+        self.assertIn(f"repos/{REPO}/issues/comments/12", self.comments[0][0])
 
     def test_reports_a_refused_merge(self):
         with self.assertRaises(RuntimeError):
             self.execute(merge_fails=True)
-        self.assertIn("/issues/7/comments", " ".join(self.calls[-1]))
+        self.assertEqual(1, len(self.comments))
 
 
 if __name__ == "__main__":

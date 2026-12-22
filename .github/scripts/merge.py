@@ -26,53 +26,66 @@ def needs_human(files):
     return sorted(n for n in names if not AUTO.search(n) or PROTECTED.search(n))
 
 
-def notice(api, number, text):
-    found = gh("api", "--paginate", f"{api}/issues/{number}/comments", "--jq",
+def notice(api, pull, text):
+    comments = f"{api}/issues/{pull['number']}/comments"
+    found = gh("api", "--paginate", comments, "--jq",
                f'.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("{MARKER}"))) | .id')
-    target = (["-X", "PATCH", f"{api}/issues/comments/{found.splitlines()[-1]}"] if found
-              else [f"{api}/issues/{number}/comments"])
-    gh("api", *target, "--input", "-", "--silent", input=json.dumps({"body": f"{MARKER}\n{text}"}))
+    target = ["-X", "PATCH", f"{api}/issues/comments/{found.splitlines()[-1]}"] if found else [comments]
+    body = f"{MARKER}\n{text}\n\n기준 커밋 `{pull['head']['sha'][:7]}`"
+    gh("api", *target, "--input", "-", "--silent", input=json.dumps({"body": body}))
+
+
+def eligible(pull, repo, sha):
+    return (pull["state"] == "open" and not pull["draft"] and pull["base"]["ref"] == "main"
+            and pull["head"]["sha"] == sha and (pull["head"]["repo"] or {}).get("full_name") == repo)
 
 
 def main(repo, sha):
+    """같은 커밋을 쓰는 PR이 여럿일 수 있으므로, AI 검증이 기록한 PR을 기준으로 나머지를 확인한다."""
     api = f"repos/{repo}"
-    ci = gh("api", f"{api}/actions/workflows/pr.yml/runs?head_sha={sha}&event=pull_request",
-            "--jq", ".workflow_runs[0].conclusion")
     ai = next((s for s in json.loads(gh("api", f"{api}/commits/{sha}/status"))["statuses"]
-               if s["context"] == "ai-review"), {"state": "없음"})
-    if (ci, ai["state"]) != ("success", "success"):
-        return f"대기: CI={ci} AI={ai['state']}"
-
-    pulls = [p for p in json.loads(gh("api", f"{api}/commits/{sha}/pulls"))
-             if p["state"] == "open" and not p["draft"] and p["base"]["ref"] == "main"
-             and p["head"]["sha"] == sha and p["html_url"] == ai["target_url"]
-             and (p["head"]["repo"] or {}).get("full_name") == repo]
-    if not pulls:
+               if s["context"] == "ai-review"), None)
+    if not ai or ai["state"] != "success":
+        return "대기: AI 검증이 통과하지 않음"
+    match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/(\d+)", ai["target_url"] or "")
+    if not match:
         return "대상 없음"
-    number = str(pulls[0]["number"])
+    number = int(match[1])
+    pull = json.loads(gh("api", f"{api}/pulls/{number}"))
+    if not eligible(pull, repo, sha):
+        return "대상 없음"
+    runs = json.loads(gh("api", f"{api}/actions/workflows/pr.yml/runs?head_sha={sha}&event=pull_request"))
+    ci = next((r["conclusion"] for r in runs["workflow_runs"]
+               if number in [p["number"] for p in r["pull_requests"]]), None)
+    if ci != "success":
+        return f"대기: CI={ci}"
 
     files = [json.loads(line) for line in gh(
         "api", "--paginate", f"{api}/pulls/{number}/files", "--jq",
         ".[] | {filename, previous_filename}").splitlines()]
+    # 조회하는 사이 대상 브랜치나 커밋이 바뀌었을 수 있다.
+    pull = json.loads(gh("api", f"{api}/pulls/{number}"))
+    if not eligible(pull, repo, sha):
+        return "대상 없음"
     # 파일 목록 API는 3,000개까지만 준다. 전부 확인하지 못하면 자동 머지하지 않는다.
-    if len(files) != int(gh("api", f"{api}/pulls/{number}", "--jq", ".changed_files")):
-        notice(api, number, "검증은 통과했지만 변경 파일을 모두 확인하지 못했습니다. 사람이 확인하고 머지하세요.")
+    if len(files) != pull["changed_files"]:
+        notice(api, pull, "검증은 통과했지만 변경 파일을 모두 확인하지 못했습니다. 사람이 확인하고 머지하세요.")
         return "사람 확인"
     if AI_HUMAN in (ai["description"] or ""):
-        notice(api, number, "검증을 모두 통과했습니다. AI 검증 댓글의 이유를 사람이 확인하고 머지하세요.")
+        notice(api, pull, "검증을 모두 통과했습니다. AI 검증 댓글의 이유를 사람이 확인하고 머지하세요.")
         return "사람 확인"
     reasons = needs_human(files)
     if reasons:
         shown = "\n".join(f"- `{name}`" for name in reasons[:50])
         rest = f"\n- 그 외 {len(reasons) - 50}개" if len(reasons) > 50 else ""
-        notice(api, number, f"검증을 모두 통과했습니다. 아래 파일은 사람이 확인하고 머지해야 합니다.\n\n{shown}{rest}")
+        notice(api, pull, f"검증을 모두 통과했습니다. 아래 파일은 사람이 확인하고 머지해야 합니다.\n\n{shown}{rest}")
         return "사람 확인"
 
     try:
-        gh("pr", "merge", number, "--repo", repo, "--rebase", "--delete-branch", "--match-head-commit", sha)
+        gh("pr", "merge", str(number), "--repo", repo, "--rebase", "--delete-branch", "--match-head-commit", sha)
     except RuntimeError:
-        notice(api, number, "검증은 통과했지만 자동 머지하지 못했습니다. 브랜치가 최신 main보다 뒤처졌거나 충돌이 "
-                            "있으면 갱신해 푸시하고 AI 검증을 다시 실행하세요. 아니면 PR 머지 워크플로의 로그를 확인하세요.")
+        notice(api, pull, "검증은 통과했지만 자동 머지하지 못했습니다. 브랜치가 최신 main보다 뒤처졌거나 충돌이 "
+                          "있으면 갱신해 푸시하고 AI 검증을 다시 실행하세요. 아니면 PR 머지 워크플로의 로그를 확인하세요.")
         raise
     return "머지 완료"
 
