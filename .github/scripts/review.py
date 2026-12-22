@@ -6,6 +6,7 @@
 
 codex와 gh에 로그인된 개발자 컴퓨터에서 실행한다. 결과가 없거나 형식이 틀리면 통과시키지 않는다.
 """
+import fcntl
 import json
 import os
 import re
@@ -22,7 +23,7 @@ TIMEOUT = 20 * 60
 MAX_COMMENT = 60000
 NAMES = {"quality": "코드 품질", "correctness": "정확성·동시성", "security": "보안·인가",
          "tests": "테스트", "design": "설계·API", "database": "DB"}
-DB_PATH = re.compile(r"^src/main/resources/db/|/(entity|repository)/")
+DB_PATH = re.compile(r"^src/main/(resources|java)/db/|/(entity|repository)/")
 DB_CODE = re.compile(r"JdbcClient|JdbcTemplate|EntityManager|@Query|@Entity|@Lock|\.sql\(")
 
 FINDING = {"severity": {"type": "string", "enum": ["blocking", "advisory"]},
@@ -55,6 +56,7 @@ def check_pr(pr):
 
 
 def choose(changed, read):
+    """read(경로)는 변경 전후 내용을 합쳐 반환한다. SQL을 지운 변경도 DB 검증 대상이다."""
     reviewers = ["quality", "correctness", "security", "tests", "design"]
     if any(DB_PATH.search(f) or (f.startswith("src/main/") and f.endswith(".java") and DB_CODE.search(read(f)))
            for f in changed):
@@ -64,10 +66,11 @@ def choose(changed, read):
 
 def parse(text):
     data = json.loads(text)
-    if not isinstance(data["summary"], str):
-        raise ValueError("요약 형식 오류")
+    if not isinstance(data["summary"], str) or not isinstance(data["findings"], list):
+        raise ValueError("결과 형식 오류")
     for finding in data["findings"]:
-        if finding["severity"] not in ("blocking", "advisory") or any(key not in finding for key in FINDING):
+        if finding["severity"] not in ("blocking", "advisory") or type(finding["line"]) is not int \
+                or any(not isinstance(finding[key], str) for key in FINDING if key != "line"):
             raise ValueError("지적 형식 오류")
     return data
 
@@ -112,16 +115,17 @@ def render(results, sha, repo_url):
 
 def merge_commit(number, head):
     """main과 PR을 합친 커밋을 가져온다. GitHub이 새 푸시를 반영할 때까지 잠시 기다린다."""
+    reason = "GitHub이 최신 커밋을 아직 반영하지 않았습니다."
     for _ in range(12):
         try:
             run("git", "fetch", "-q", "origin", f"refs/pull/{number}/merge")
             commit, _base, merged = run("git", "rev-list", "--parents", "-n1", "FETCH_HEAD").split()
             if merged == head:
                 return commit
-        except Stop:
-            pass
+        except Stop as error:
+            reason = str(error)
         time.sleep(5)
-    raise Stop("PR을 main과 합칠 수 없습니다. 충돌이 있는지 확인하세요.")
+    raise Stop(f"PR과 main을 합친 커밋을 가져오지 못했습니다. 충돌이 있는지도 확인하세요. ({reason})")
 
 
 def snapshot(commit, pr, previous, folder):
@@ -161,48 +165,40 @@ def ask_codex(reviewer, folder, output):
 
 
 def main(number=None):
-    fields = "number,title,body,state,isDraft,isCrossRepository,headRefOid,baseRefName,url"
-    pr = json.loads(run("gh", "pr", "view", *([number] if number else []), "--json", fields))
+    number = number or run("gh", "pr", "view", "--json", "number", "-q", ".number")
+    repo_url = run("gh", "repo", "view", "--json", "url", "-q", ".url")
+    # 같은 PR의 검증이 겹치면 늦게 끝난 쪽이 최신 결과를 덮어쓴다. 한 번에 하나만 실행한다.
+    name = re.sub(r"\W+", "-", f"{repo_url}-{int(number)}")
+    with open(Path(tempfile.gettempdir(), f"covia-review-{name}.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return review(str(int(number)), repo_url)
+
+
+def review(number, repo_url):
+    fields = "title,body,state,isDraft,isCrossRepository,headRefOid,baseRefName,url"
+    pr = json.loads(run("gh", "pr", "view", number, "--json", fields))
     check_pr(pr)
-    number, sha = pr["number"], pr["headRefOid"]
-    repo_url = pr["url"].rsplit("/pull/", 1)[0]
-    api = "repos/" + "/".join(repo_url.split("/")[-2:])
+    sha, api = pr["headRefOid"], "repos/" + "/".join(repo_url.split("/")[-2:])
 
     def status(state, text):
         run("gh", "api", f"{api}/statuses/{sha}", "-f", f"state={state}", "-f", f"context={CONTEXT}",
             "-f", f"description={text}", "-f", f"target_url={pr['url']}", "--silent")
 
-    me = run("gh", "api", "user", "-q", ".login")
-    found = [json.loads(line) for line in run(
-        "gh", "api", "--paginate", f"{api}/issues/{number}/comments",
-        "--jq", ".[] | {id, body, login: .user.login}").splitlines()]
-    comment = next((c for c in found if c["login"] == me and c["body"].startswith(MARKER)), None)
-
     status("pending", "Codex 검증 중")
     try:
-        commit = merge_commit(number, sha)
-        with tempfile.TemporaryDirectory(prefix="covia-review-") as temp:
-            folder, output = Path(temp, "code"), Path(temp, "result")
-            folder.mkdir()
-            output.mkdir()
-            snapshot(commit, pr, comment and comment["body"], folder)
-            (output / "schema.json").write_text(json.dumps(SCHEMA), encoding="utf-8")
-            changed = run("git", "diff", "--name-only", "--no-renames", f"{commit}^1", commit).splitlines()
-
-            def read(name):
-                path = folder / name
-                return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-
-            reviewers = choose(changed, read)
-            print(f"PR #{number} {sha[:7]}: {', '.join(NAMES[r] for r in reviewers)} 검증 시작", flush=True)
-            with ThreadPoolExecutor(len(reviewers)) as pool:
-                results = dict(zip(reviewers, pool.map(lambda r: ask_codex(r, folder, output), reviewers)))
+        me = run("gh", "api", "user", "-q", ".login")
+        found = [json.loads(line) for line in run(
+            "gh", "api", "--paginate", f"{api}/issues/{number}/comments",
+            "--jq", ".[] | {id, body, login: .user.login}").splitlines()]
+        comment = next((c for c in found if c["login"] == me and c["body"].startswith(MARKER)), None)
+        results = inspect(pr, merge_commit(number, sha), comment and comment["body"])
         state, body = render(results, sha, repo_url)
+        if run("gh", "pr", "view", number, "--json", "headRefOid", "-q", ".headRefOid") != sha:
+            raise Stop("검증 중에 새 커밋이 올라왔습니다. 다시 실행하세요.")
         # 댓글을 먼저 남긴다. success 상태가 기록되면 바로 머지될 수 있다.
-        payload = json.dumps({"body": body})
         target = (["-X", "PATCH", f"{api}/issues/comments/{comment['id']}"] if comment
                   else [f"{api}/issues/{number}/comments"])
-        run("gh", "api", *target, "--input", "-", "--silent", input=payload)
+        run("gh", "api", *target, "--input", "-", "--silent", input=json.dumps({"body": body}))
         status(state, {"success": "통과", "failure": "수정 필요", "error": "검증 미완료"}[state])
     except BaseException:
         status("error", "검증을 끝내지 못함")
@@ -211,9 +207,30 @@ def main(number=None):
     return {"success": 0, "failure": 1, "error": 2}[state]
 
 
+def inspect(pr, commit, previous):
+    # -z가 없으면 Git이 한글 경로를 이스케이프해 경로 규칙과 맞지 않는다.
+    changed = [f for f in run("git", "diff", "--name-only", "--no-renames", "-z", f"{commit}^1", commit).split("\0") if f]
+
+    def read(name):
+        sides = [subprocess.run(["git", "show", f"{side}:{name}"], capture_output=True).stdout
+                 for side in (f"{commit}^1", commit)]
+        return b"\n".join(sides).decode("utf-8", errors="replace")
+
+    reviewers = choose(changed, read)
+    with tempfile.TemporaryDirectory(prefix="covia-review-") as temp:
+        folder, output = Path(temp, "code"), Path(temp, "result")
+        folder.mkdir()
+        output.mkdir()
+        snapshot(commit, pr, previous, folder)
+        (output / "schema.json").write_text(json.dumps(SCHEMA), encoding="utf-8")
+        print(f"{pr['url']} {pr['headRefOid'][:7]}: {', '.join(NAMES[r] for r in reviewers)} 검증 시작", flush=True)
+        with ThreadPoolExecutor(len(reviewers)) as pool:
+            return dict(zip(reviewers, pool.map(lambda r: ask_codex(r, folder, output), reviewers)))
+
+
 if __name__ == "__main__":
     try:
         sys.exit(main(*sys.argv[1:2]))
-    except Stop as stop:
+    except (Stop, OSError, ValueError, subprocess.SubprocessError) as stop:
         print(f"검증 중단: {stop}", file=sys.stderr)
         sys.exit(2)
