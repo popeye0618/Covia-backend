@@ -1,12 +1,19 @@
 import contextlib
 import io
 import json
+import threading
 import unittest
+import uuid
 from unittest import mock
 
+import merge
 import review
 
 PR = {"isCrossRepository": False, "state": "OPEN", "isDraft": False, "baseRefName": "main"}
+
+
+def human(reason):
+    return {**result(), "needs_human": reason}
 
 
 def finding(severity="blocking", **changes):
@@ -15,7 +22,7 @@ def finding(severity="blocking", **changes):
 
 
 def result(*findings):
-    return {"summary": "확인함", "findings": list(findings)}
+    return {"summary": "확인함", "needs_human": "", "findings": list(findings)}
 
 
 class VerdictTest(unittest.TestCase):
@@ -32,13 +39,13 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual("error", self.state({}))
 
     def test_comment_neutralizes_mentions_and_markers(self):
-        body = review.render({"security": result(finding(title="@someone <!-- x"))}, "abcdef1", "r")[1]
+        body = review.render({"security": result(finding(title="@someone <!-- x"))}, "abcdef1", "r")[2]
         self.assertNotIn("@someone", body)
         self.assertEqual(1, body.count("<!--"))
 
     def test_malformed_output_is_rejected(self):
-        for bad in ("", "{}", '{"summary":"s"}', json.dumps(result(finding("critical"))),
-                    '{"summary":"s","findings":{}}', '{"summary":"s","findings":""}',
+        for bad in ("", "{}", '{"summary":"s"}', '{"summary":"s","findings":[]}', json.dumps(result(finding("critical"))),
+                    '{"summary":"s","needs_human":"","findings":{}}', '{"summary":"s","needs_human":"","findings":""}',
                     json.dumps(result(finding(line="3"))), json.dumps(result(finding(title=None))),
                     json.dumps(result({"severity": "blocking"}))):
             with self.assertRaises((ValueError, KeyError, TypeError)):
@@ -46,18 +53,40 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(1, len(review.parse(json.dumps(result(finding())))["findings"]))
 
 
-class SelectionTest(unittest.TestCase):
+class RunTest(unittest.TestCase):
     def test_every_field_is_always_covered(self):
-        self.assertEqual(["quality", "correctness", "security", "tests", "design"],
-                         review.choose(["README.md"], lambda _: ""))
+        asked = []
+        with mock.patch.object(review, "snapshot"), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(review, "ask_codex", lambda reviewer, *_: asked.append(reviewer) or result()):
+            results = review.inspect({"url": "u", "headRefOid": "abc"}, "m", None)
+        expected = {"quality", "correctness", "security", "tests", "design", "database"}
+        self.assertEqual(expected, set(asked))
+        self.assertEqual(expected, set(results))
+        for reviewer in expected:
+            self.assertTrue((review.Path(review.__file__).parent.parent / "review" / f"{reviewer}.md").is_file())
 
-    def test_database_reviewer_follows_sql_not_only_packages(self):
-        service = "src/main/java/com/covia/api/studysession/SessionStore.java"
-        self.assertIn("database", review.choose([service], lambda _: "private final JdbcClient db;"))
-        for migration in ("src/main/resources/db/migration/V16__스터디.sql", "src/main/java/db/migration/V16__A.java"):
-            self.assertIn("database", review.choose([migration], lambda _: ""))
-        self.assertNotIn("database", review.choose([service], lambda _: "class A {}"))
-        self.assertNotIn("database", review.choose(["README.md"], lambda _: "JdbcClient"))
+    def test_reviews_of_one_pull_request_never_overlap(self):
+        entered, release, order = threading.Event(), threading.Event(), []
+
+        def slow(number, _):
+            order.append("start")
+            entered.set()
+            release.wait(5)
+            order.append("end")
+            return 0
+
+        url = f"https://example.test/lock/{uuid.uuid4()}"
+        with mock.patch.object(review, "run", lambda *_: url), mock.patch.object(review, "review", slow):
+            threads = [threading.Thread(target=review.main, args=("7",)) for _ in range(2)]
+            threads[0].start()
+            self.assertTrue(entered.wait(5))
+            threads[1].start()
+            threads[1].join(0.3)
+            self.assertEqual(["start"], order)
+            release.set()
+            for thread in threads:
+                thread.join(5)
+        self.assertEqual(["start", "end", "start", "end"], order)
 
     def test_untrusted_or_unready_pr_is_refused(self):
         review.check_pr(PR)
@@ -69,17 +98,17 @@ class SelectionTest(unittest.TestCase):
 class RecordingTest(unittest.TestCase):
     """댓글과 상태가 어떤 순서로 기록되는지 외부 명령을 대체해 확인한다."""
 
-    def execute(self, results, heads=("abc", "abc"), comment_fails=False):
-        self.events, heads = [], list(heads)
+    def execute(self, results, heads=("abc", "abc"), bodies=("b", "b"), comment_fails=False):
+        self.events, heads, bodies = [], list(heads), list(bodies)
 
         def run(*args, **_):
             text = " ".join(args)
             if "/statuses/" in text:
                 self.events.append(next(a for a in args if a.startswith("state=")).removeprefix("state="))
+                self.description = next(a for a in args if a.startswith("description="))
             elif args[:3] == ("gh", "pr", "view"):
-                head = heads.pop(0)
-                return head if "-q" in args else json.dumps(
-                    {**PR, "title": "t", "body": "", "headRefOid": head, "url": "https://example.test/o/r/pull/7"})
+                return json.dumps({**PR, "title": "t", "body": bodies.pop(0), "headRefOid": heads.pop(0),
+                                   "url": "https://example.test/o/r/pull/7"})
             elif "--input" in args:
                 if comment_fails:
                     raise review.Stop("댓글 실패")
@@ -96,8 +125,14 @@ class RecordingTest(unittest.TestCase):
             self.assertEqual(code, self.execute(results))
             self.assertEqual(["pending", "comment", state], self.events)
 
+    def test_human_request_is_passed_to_the_merge_step(self):
+        self.assertEqual(0, self.execute({"security": human("게스트 세션 판정 쿼리 변경")}))
+        self.assertIn(merge.AI_HUMAN, self.description)
+        self.execute({"security": result()})
+        self.assertNotIn(merge.AI_HUMAN, self.description)
+
     def test_interrupted_review_never_records_success(self):
-        for options in ({"heads": ("abc", "new")}, {"comment_fails": True}):
+        for options in ({"heads": ("abc", "new")}, {"bodies": ("b", "수정")}, {"comment_fails": True}):
             with self.assertRaises(review.Stop):
                 self.execute({"tests": result()}, **options)
             self.assertEqual(["pending", "error"], self.events)

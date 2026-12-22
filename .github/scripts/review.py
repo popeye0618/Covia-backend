@@ -23,14 +23,13 @@ TIMEOUT = 20 * 60
 MAX_COMMENT = 60000
 NAMES = {"quality": "코드 품질", "correctness": "정확성·동시성", "security": "보안·인가",
          "tests": "테스트", "design": "설계·API", "database": "DB"}
-DB_PATH = re.compile(r"^src/main/(resources|java)/db/|/(entity|repository)/")
-DB_CODE = re.compile(r"JdbcClient|JdbcTemplate|EntityManager|@Query|@Entity|@Lock|\.sql\(")
+HUMAN = "통과 · 사람 확인 필요"  # merge.py가 이 문구를 보고 자동 머지를 멈춘다.
 
 FINDING = {"severity": {"type": "string", "enum": ["blocking", "advisory"]},
            "file": {"type": "string"}, "line": {"type": "integer"}, "title": {"type": "string"},
            "scenario": {"type": "string"}, "suggestion": {"type": "string"}}
-SCHEMA = {"type": "object", "additionalProperties": False, "required": ["summary", "findings"],
-          "properties": {"summary": {"type": "string"},
+SCHEMA = {"type": "object", "additionalProperties": False, "required": ["summary", "needs_human", "findings"],
+          "properties": {"summary": {"type": "string"}, "needs_human": {"type": "string"},
                          "findings": {"type": "array", "items": {
                              "type": "object", "additionalProperties": False,
                              "required": list(FINDING), "properties": FINDING}}}}
@@ -55,18 +54,10 @@ def check_pr(pr):
         raise Stop("main을 대상으로 열린, 초안이 아닌 PR만 검증합니다.")
 
 
-def choose(changed, read):
-    """read(경로)는 변경 전후 내용을 합쳐 반환한다. SQL을 지운 변경도 DB 검증 대상이다."""
-    reviewers = ["quality", "correctness", "security", "tests", "design"]
-    if any(DB_PATH.search(f) or (f.startswith("src/main/") and f.endswith(".java") and DB_CODE.search(read(f)))
-           for f in changed):
-        reviewers.append("database")
-    return reviewers
-
-
 def parse(text):
     data = json.loads(text)
-    if not isinstance(data["summary"], str) or not isinstance(data["findings"], list):
+    if not isinstance(data["summary"], str) or not isinstance(data["needs_human"], str) \
+            or not isinstance(data["findings"], list):
         raise ValueError("결과 형식 오류")
     for finding in data["findings"]:
         if finding["severity"] not in ("blocking", "advisory") or type(finding["line"]) is not int \
@@ -81,14 +72,16 @@ def one_line(text):
 
 
 def render(results, sha, repo_url):
-    """results: {검증자: 결과 dict 또는 None(결과 없음)}. (상태, 댓글 본문)을 반환한다."""
-    missing, blocking, advisory, summaries = [], [], [], []
+    """results: {검증자: 결과 dict 또는 None(결과 없음)}. (상태, 사람 확인 여부, 댓글 본문)을 반환한다."""
+    missing, blocking, advisory, summaries, human = [], [], [], [], []
     for reviewer, data in results.items():
         name = NAMES[reviewer]
         if data is None:
             missing.append(f"- {name} 검증이 끝나지 않음")
             continue
         summaries.append(f"- **{name}:** {one_line(data['summary'])}")
+        if data["needs_human"].strip():
+            human.append(f"- {one_line(data['needs_human'])} · {name}")
         for f in data["findings"]:
             link = f"{repo_url}/blob/{sha}/{f['file']}#L{f['line']}"
             (blocking if f["severity"] == "blocking" else advisory).append(
@@ -104,24 +97,27 @@ def render(results, sha, repo_url):
         lines += [*missing, ""]
     if blocking:
         lines += [f"### 머지 전 수정 ({len(blocking)})", *blocking]
+    if human:
+        lines += ["### 사람이 확인하고 머지할 이유", *human, ""]
     if advisory:
         lines += [f"<details><summary>참고 의견 {len(advisory)}개 (머지를 막지 않음)</summary>", "",
                   *advisory, "</details>", ""]
     if summaries:
         lines += ["### 검증 요약", *summaries]
     body = "\n".join(lines)
-    return state, body if len(body) <= MAX_COMMENT else body[:MAX_COMMENT] + "\n\n…(생략됨)"
+    return state, bool(human), body if len(body) <= MAX_COMMENT else body[:MAX_COMMENT] + "\n\n…(생략됨)"
 
 
 def merge_commit(number, head):
     """main과 PR을 합친 커밋을 가져온다. GitHub이 새 푸시를 반영할 때까지 잠시 기다린다."""
-    reason = "GitHub이 최신 커밋을 아직 반영하지 않았습니다."
+    reason = waiting = "GitHub이 최신 커밋을 아직 반영하지 않았습니다."
     for _ in range(12):
         try:
             run("git", "fetch", "-q", "origin", f"refs/pull/{number}/merge")
             commit, _base, merged = run("git", "rev-list", "--parents", "-n1", "FETCH_HEAD").split()
             if merged == head:
                 return commit
+            reason = waiting
         except Stop as error:
             reason = str(error)
         time.sleep(5)
@@ -192,14 +188,15 @@ def review(number, repo_url):
             "--jq", ".[] | {id, body, login: .user.login}").splitlines()]
         comment = next((c for c in found if c["login"] == me and c["body"].startswith(MARKER)), None)
         results = inspect(pr, merge_commit(number, sha), comment and comment["body"])
-        state, body = render(results, sha, repo_url)
-        if run("gh", "pr", "view", number, "--json", "headRefOid", "-q", ".headRefOid") != sha:
-            raise Stop("검증 중에 새 커밋이 올라왔습니다. 다시 실행하세요.")
+        state, human, body = render(results, sha, repo_url)
+        now = json.loads(run("gh", "pr", "view", number, "--json", fields))
+        if any(now[key] != pr[key] for key in ("headRefOid", "title", "body")):
+            raise Stop("검증 중에 커밋이나 PR 설명이 바뀌었습니다. 다시 실행하세요.")
         # 댓글을 먼저 남긴다. success 상태가 기록되면 바로 머지될 수 있다.
         target = (["-X", "PATCH", f"{api}/issues/comments/{comment['id']}"] if comment
                   else [f"{api}/issues/{number}/comments"])
         run("gh", "api", *target, "--input", "-", "--silent", input=json.dumps({"body": body}))
-        status(state, {"success": "통과", "failure": "수정 필요", "error": "검증 미완료"}[state])
+        status(state, {"success": HUMAN if human else "통과", "failure": "수정 필요", "error": "검증 미완료"}[state])
     except BaseException:
         status("error", "검증을 끝내지 못함")
         raise
@@ -208,24 +205,15 @@ def review(number, repo_url):
 
 
 def inspect(pr, commit, previous):
-    # -z가 없으면 Git이 한글 경로를 이스케이프해 경로 규칙과 맞지 않는다.
-    changed = [f for f in run("git", "diff", "--name-only", "--no-renames", "-z", f"{commit}^1", commit).split("\0") if f]
-
-    def read(name):
-        sides = [subprocess.run(["git", "show", f"{side}:{name}"], capture_output=True).stdout
-                 for side in (f"{commit}^1", commit)]
-        return b"\n".join(sides).decode("utf-8", errors="replace")
-
-    reviewers = choose(changed, read)
     with tempfile.TemporaryDirectory(prefix="covia-review-") as temp:
         folder, output = Path(temp, "code"), Path(temp, "result")
         folder.mkdir()
         output.mkdir()
         snapshot(commit, pr, previous, folder)
         (output / "schema.json").write_text(json.dumps(SCHEMA), encoding="utf-8")
-        print(f"{pr['url']} {pr['headRefOid'][:7]}: {', '.join(NAMES[r] for r in reviewers)} 검증 시작", flush=True)
-        with ThreadPoolExecutor(len(reviewers)) as pool:
-            return dict(zip(reviewers, pool.map(lambda r: ask_codex(r, folder, output), reviewers)))
+        print(f"{pr['url']} {pr['headRefOid'][:7]}: 검증 시작", flush=True)
+        with ThreadPoolExecutor(len(NAMES)) as pool:
+            return dict(zip(NAMES, pool.map(lambda r: ask_codex(r, folder, output), NAMES)))
 
 
 if __name__ == "__main__":
