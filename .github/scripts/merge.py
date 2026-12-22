@@ -82,7 +82,7 @@ def main(repo, sha):
         return "사람 확인"
 
     try:
-        gh("pr", "merge", str(number), "--repo", repo, "--rebase", "--delete-branch", "--match-head-commit", sha)
+        gh("pr", "merge", str(number), "--repo", repo, "--rebase", "--match-head-commit", sha)
     except RuntimeError:
         notice(api, pull, "검증은 통과했지만 자동 머지하지 못했습니다. 브랜치가 최신 main보다 뒤처졌거나 충돌이 "
                           "있으면 갱신해 푸시하고 AI 검증을 다시 실행하세요. 아니면 PR 머지 워크플로의 로그를 확인하세요.")

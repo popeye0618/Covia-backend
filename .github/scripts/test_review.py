@@ -160,6 +160,14 @@ class RecordingTest(unittest.TestCase):
             self.assertEqual(code, self.execute(results))
             self.assertEqual(["pending", "comment", state], self.events)
 
+    def test_fork_is_refused_before_its_code_is_touched(self):
+        fork = json.dumps({**PR, "isCrossRepository": True})
+        with mock.patch.multiple(review, run=mock.Mock(return_value=fork), merge_commit=mock.DEFAULT,
+                                 inspect=mock.DEFAULT) as mocks, self.assertRaises(review.Stop):
+            review.review("7", "https://example.test/o/r")
+        mocks["merge_commit"].assert_not_called()
+        mocks["inspect"].assert_not_called()
+
     def test_human_request_is_passed_to_the_merge_step(self):
         self.assertEqual(0, self.execute({"security": human("게스트 세션 판정 쿼리 변경")}))
         self.assertIn(merge.AI_HUMAN, self.description)
