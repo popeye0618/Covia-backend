@@ -6,7 +6,8 @@
 
 ```sh
 ./gradlew checkstyleMain checkstyleTest   # 린트
-./gradlew build redisIntegrationTest       # 린트와 전체 테스트. MySQL, Redis, 환경변수가 필요하다
+./gradlew build redisIntegrationTest       # 린트와 전체 Java 테스트. MySQL, Redis, 환경변수가 필요하다
+python3 -m unittest discover -s .github/scripts   # 검증·머지 스크립트 테스트
 ```
 
 `redisIntegrationTest`는 기본 `test`에 포함되지 않는다. 마이그레이션 테스트는 `COVIA_MIGRATION_TEST_URL`에 빈 DB를 지정해야 실행된다. 준비 방법과 API별 확인 순서는 `src/test/README.md`에 있다.

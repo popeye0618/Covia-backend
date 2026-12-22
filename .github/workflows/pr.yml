@@ -4,7 +4,8 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
-  # Gradle 캐시는 main에서 실행할 때만 저장된다. PR이 의존성을 매번 새로 받지 않게 한다.
+  # PR이 의존성을 매번 새로 받지 않게 main에서 Gradle 캐시를 저장한다. 사람이 머지했을 때만 실행된다.
+  # 자동 머지는 GITHUB_TOKEN을 써서 이 실행을 만들지 않지만, 의존성을 바꾸는 PR은 항상 사람이 머지한다.
   push:
     branches: [main]
 
@@ -148,4 +149,4 @@ jobs:
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  ${file}" | sha256sum -c -
           tar -xzf "$file" gitleaks
           cd "$GITHUB_WORKSPACE"
-          "$RUNNER_TEMP/gitleaks" git --redact --no-banner .
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --log-opts=HEAD .

@@ -56,6 +56,7 @@ class MergeTest(unittest.TestCase):
                 self.comments.append((args, json.loads(kwargs["input"])["body"]))
                 return ""
             if "/actions/" in path:
+                self.assertIn(f"head_sha={SHA}&event=pull_request", path)
                 return json.dumps({"workflow_runs": [{"conclusion": c, "pull_requests": [{"number": n}]}
                                                      for n, c in runs]})
             if path.endswith(f"/commits/{SHA}/status"):
