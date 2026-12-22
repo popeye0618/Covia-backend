@@ -30,6 +30,7 @@ set -a
 source .env.local
 set +a
 export DB_URL="jdbc:mysql://127.0.0.1:3306/covia_test"
+export TZ=Asia/Seoul
 ./gradlew test redisIntegrationTest
 ```
 
