@@ -10,6 +10,7 @@ import com.covia.api.studysession.dto.SessionPresentation;
 import com.covia.api.studysession.enums.SessionStatus;
 import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.repository.PreparationRepository;
+import com.covia.api.studysession.repository.SessionSeatRepository;
 import com.covia.api.studysession.repository.StudySessionRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
@@ -40,6 +41,7 @@ public class SessionService {
     private final SessionAccess access;
     private final StudySessionRepository store;
     private final PreparationRepository tasks;
+    private final SessionSeatRepository seats;
     private final JsonMapper json;
     @Value("${app.study-session.start-enabled}")
     private boolean startEnabled;
@@ -115,6 +117,7 @@ public class SessionService {
             throw SessionErrorCode.PHASE.failure();
         }
         store.markEnded(session, json.writeValueAsString(store.questions(session)));
+        seats.clear(session);
         return store.header(study, session);
     }
 

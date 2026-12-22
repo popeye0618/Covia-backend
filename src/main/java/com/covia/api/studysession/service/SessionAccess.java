@@ -4,6 +4,7 @@ import com.covia.api.study.api.SessionStudyAccess;
 import com.covia.api.study.dto.StudyOut;
 import com.covia.api.study.enums.StudyAction;
 import com.covia.api.studysession.dto.SessionHeaderOut;
+import com.covia.api.studysession.enums.RecordingMode;
 import com.covia.api.studysession.enums.SessionStatus;
 import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.repository.StudySessionRepository;
@@ -25,6 +26,11 @@ public class SessionAccess {
         return store.header(study, session);
     }
 
+    public SessionHeaderOut lockForLiveEntry(long user, long study, long session) {
+        studies.lockForSession(user, study, List.of());
+        return store.lockHeader(study, session);
+    }
+
     public SessionHeaderOut prepare(long user, long study, long session, StudyAction action) {
         var header = write(user, study, session, List.of(), action);
         preparing(header);
@@ -35,6 +41,16 @@ public class SessionAccess {
         var header = write(user, study, session, List.of(), null);
         if (header.status() == SessionStatus.IN_PROGRESS) {
             throw SessionErrorCode.PHASE.failure();
+        }
+    }
+
+    public static void requireLiveEntry(SessionHeaderOut header, boolean recordingConsent) {
+        if (header.status() != SessionStatus.IN_PROGRESS) {
+            throw SessionErrorCode.PHASE.failure();
+        }
+
+        if (header.recording() != RecordingMode.OFF && !recordingConsent) {
+            throw SessionErrorCode.RECORDING_CONSENT_REQUIRED.failure();
         }
     }
 
