@@ -127,7 +127,13 @@ jobs:
         run: ./gradlew checkstyleMain checkstyleTest --continue
       - name: 검증 스크립트 테스트
         working-directory: .github/scripts
-        run: python3 -m unittest
+        shell: bash # 파이프 앞쪽의 실패도 잡는다.
+        run: |
+          python3 -m unittest 2>&1 | tee "$RUNNER_TEMP/unittest.log"
+          if grep -q 'skipped=' "$RUNNER_TEMP/unittest.log"; then
+            echo "::error::건너뛴 테스트가 있습니다."
+            exit 1
+          fi
 
   secrets:
     name: 비밀값 검사
