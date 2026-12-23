@@ -2,16 +2,104 @@ import contextlib
 import fcntl
 import io
 import json
+import os
+import platform
+import re
+import shutil
+import stat
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import uuid
+from pathlib import Path
 from unittest import mock
 
 import merge
 import review
 
 PR = {"isCrossRepository": False, "state": "OPEN", "isDraft": False, "baseRefName": "main"}
+
+
+# 실제 프로세스로 실행되는 가짜 codex. 같은 폴더의 plan.json에 적힌 대로 움직이고 받은 입력을 seen/에 남긴다.
+# 테스트 대상이 끝내지 못해도 스스로 끝난다. 정상 결과를 남기고 끝나므로 제한을 지키지 않은 구현은 통과하지 못한다.
+FAKE_CODEX = """#!{python}
+import json, os, re, signal, sys, time
+from pathlib import Path
+
+signal.alarm(6)
+home = Path(__file__).parent
+seen = home / "seen"
+prompt = sys.stdin.read()
+reviewer = re.findall(r"review/([a-z]+)[.]md", prompt.replace("review/common.md", ""))[0]
+plan = json.loads((home / "plan.json").read_text())
+plan = {{**plan["all"], **plan.get(reviewer, {{}})}}
+
+
+def leave(name, value):
+    (seen / (name + ".tmp")).write_text(json.dumps(value))
+    (seen / (name + ".tmp")).rename(seen / name)
+
+
+print(plan["says"], flush=True)
+print(plan["says"], file=sys.stderr, flush=True)
+leave(reviewer + ".started", {{"pid": os.getpid(), "argv": sys.argv[1:], "env": dict(os.environ), "prompt": prompt}})
+end = time.monotonic() + plan["seconds"]
+while time.monotonic() < end:
+    if not Path(__file__).exists():
+        os._exit(1)
+    time.sleep(0.02)
+if plan["needs_caffeinate"]:
+    end = time.monotonic() + 1
+    while not (seen / "caffeinate").exists() and time.monotonic() < end:
+        time.sleep(0.02)
+    if not (seen / "caffeinate").exists() or (seen / "caffeinate.ended").exists():
+        sys.exit(1)
+Path(sys.argv[sys.argv.index("-o") + 1]).write_text(plan["result"], encoding="utf-8")
+leave(reviewer + ".finished", time.time())
+sys.exit(plan["exit"])
+"""
+# 실제 caffeinate -w처럼 검증하는 프로세스보다 먼저 끝나지 않는다. 테스트 폴더가 지워지거나 3초쯤 지나면 끝난다.
+FAKE_CAFFEINATE = """#!/bin/sh
+cd "{home}" || exit 1
+printf '%s\\n' "$@" > seen/caffeinate.tmp
+/bin/mv seen/caffeinate.tmp seen/caffeinate
+n=0
+while [ -e codex ] && [ $n -lt 60 ]; do /bin/sleep 0.05; n=$((n + 1)); done
+[ -e codex ] && : > seen/caffeinate.ended
+exit 0
+"""
+LEAK = "LEAKED-FILE-CONTENT"
+
+
+def executable(path, text, mode=0o755):
+    path.write_text(text)
+    path.chmod(mode)
+
+
+def setUpModule():
+    """어느 테스트도 실제 caffeinate를 실행하거나 시스템 임시 폴더에 파일을 남기지 않게 한다."""
+    folder = Path(tempfile.mkdtemp()).resolve()
+    unittest.addModuleCleanup(shutil.rmtree, folder)
+    executable(folder / "caffeinate", "#!/bin/sh\nexit 0\n")
+    for patch in (mock.patch.object(tempfile, "tempdir", str(folder)),
+                  mock.patch.dict(os.environ, {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"})):
+        patch.start()
+        unittest.addModuleCleanup(patch.stop)
+
+
+class SleepingClock:
+    """잠자기 뒤처럼 time()만 건너뛴다. review가 보는 time 모듈만 대체하므로 다른 모듈의 시간은 그대로다."""
+
+    def __init__(self, seconds, asleep):
+        self.seconds, self.asleep = seconds, asleep
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def time(self):
+        return time.time() + (self.seconds if self.asleep() else 0)
 
 
 def human(reason):
@@ -112,20 +200,223 @@ class RunTest(unittest.TestCase):
             with self.assertRaises(review.Stop):
                 review.merge_commit("7", "new")
 
-    def test_codex_does_not_receive_application_secrets(self):
-        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()), \
-                mock.patch.dict(review.os.environ, {"DB_PASSWORD": "x", "GH_TOKEN": "x"}), \
-                mock.patch.object(review.subprocess, "run") as called:
-            self.assertIsNone(review.ask_codex("tests", review.Path(temp), review.Path(temp)))
-        env = called.call_args.kwargs["env"]
-        self.assertIn("PATH", env)
-        self.assertFalse({"DB_PASSWORD", "GH_TOKEN"} & set(env))
-
     def test_untrusted_or_unready_pr_is_refused(self):
         review.check_pr(PR)
         for change in ({"isCrossRepository": True}, {"isDraft": True}, {"state": "MERGED"}, {"baseRefName": "dev"}):
             with self.assertRaises(review.Stop):
                 review.check_pr({**PR, **change})
+
+
+class AgentTest(unittest.TestCase):
+    """가짜 codex를 실제 프로세스로 띄워 확인한다. PATH에는 가짜 명령만 있다."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.bin, self.temp, self.output = self.root / "bin", self.root / "temp", self.root / "output"
+        for folder in (self.bin, self.bin / "seen", self.temp, self.output):
+            folder.mkdir()
+        self.codex = self.bin / "codex"
+        executable(self.codex, FAKE_CODEX.format(python=sys.executable))
+        # 폴더를 지우기 전에 먼저 지워서, 아직 남은 가짜 프로세스가 스스로 끝나게 한다.
+        self.addCleanup(self.codex.unlink, missing_ok=True)
+        executable(self.bin / "caffeinate", FAKE_CAFFEINATE.format(home=self.bin))
+        self.plan()
+        for patch in (mock.patch.object(tempfile, "tempdir", str(self.temp)),
+                      mock.patch.dict(os.environ, {"PATH": str(self.bin)})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def plan(self, reviewers=None, **changes):
+        every = {"exit": 0, "seconds": 0, "says": "", "needs_caffeinate": False,
+                 "result": json.dumps(result(finding("advisory"))), **changes}
+        (self.bin / "plan.json").write_text(json.dumps({"all": every, **(reviewers or {})}))
+
+    def seen(self, name):
+        path = self.bin / "seen" / name
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def running(self, reviewer):
+        """실행된 지 0.3초가 지났는지 본다. 구현이 시작 시각을 잰 뒤에 시계를 건너뛰게 하려는 여유다."""
+        started = self.bin / "seen" / f"{reviewer}.started"
+        return started.exists() and time.time() - started.stat().st_mtime > 0.3
+
+    def ask(self, output=None):
+        """(결과, 터미널 출력)을 반환한다."""
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown):
+            data = review.ask_codex("tests", self.root, output or self.output)
+        return data, shown.getvalue()
+
+    def verify(self):
+        """PR 하나를 처음부터 끝까지 검증한다. GitHub과 Git만 대체한다."""
+        self.states, self.comments, shown = [], [], io.StringIO()
+
+        def run(*args, **kwargs):
+            if args[:3] == ("gh", "repo", "view"):
+                return "https://example.test/o/r"
+            if args[:3] == ("gh", "pr", "view"):
+                return json.dumps({**PR, "title": "t", "body": "b", "headRefOid": "abc",
+                                   "url": "https://example.test/o/r/pull/7"})
+            if "--input" in args:
+                self.comments.append(json.loads(kwargs["input"])["body"])
+            self.states += [a.removeprefix("state=") for a in args if a.startswith("state=")]
+            return ""
+
+        with mock.patch.multiple(review, run=run, merge_commit=lambda *_: "m", snapshot=mock.DEFAULT), \
+                contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown):
+            code = review.main("7")
+        return code, shown.getvalue()
+
+    def kept_logs(self):
+        return [p for p in self.temp.rglob("*") if p.is_file() and not p.is_symlink() and LEAK in p.read_text()]
+
+    def assert_ended_early(self, reviewer):
+        started = self.seen(f"{reviewer}.started")
+        self.assertIsNotNone(started, "codex가 실행되지 않음")
+        self.assertIsNone(self.seen(f"{reviewer}.finished"), "제한을 넘긴 프로세스를 끝내지 않고 기다림")
+        # 회수하지 않은 프로세스는 끝났어도 신호를 받을 수 있다.
+        with self.assertRaises(ProcessLookupError, msg="프로세스가 남아 있거나 회수되지 않음"):
+            os.kill(started["pid"], 0)
+
+    def test_agent_receives_the_prompt_and_its_result_is_used_without_delay(self):
+        data, _ = self.ask()
+        returned = time.time()
+        self.assertEqual(result(finding("advisory")), data)
+        self.assertLess(returned - self.seen("tests.finished"), 2.5)
+        started = self.seen("tests.started")
+        for name in ("common", "tests"):
+            self.assertIn(f".github/review/{name}.md", started["prompt"])
+        argv = started["argv"]
+        self.assertEqual("exec", argv[0])
+        self.assertEqual("read-only", argv[argv.index("--sandbox") + 1])
+        self.assertEqual(str(self.root), argv[argv.index("-C") + 1])
+
+    def test_codex_does_not_receive_application_secrets(self):
+        with mock.patch.dict(os.environ, {"DB_PASSWORD": "x", "GH_TOKEN": "x", "CODEX_HOME": "/codex-home"}):
+            given = dict(os.environ)
+            self.assertIsNotNone(self.ask()[0])
+        env = self.seen("tests.started")["env"]
+        self.assertEqual(str(self.bin), env["PATH"])
+        self.assertEqual("/codex-home", env["CODEX_HOME"])
+        self.assertFalse({"DB_PASSWORD", "GH_TOKEN"} & set(env))
+        # 뒤의 둘은 넘기지 않아도 Python과 macOS가 자식 프로세스에 스스로 넣는다.
+        added = {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
+        self.assertEqual(set(), set(given) & set(env) - set(review.CODEX_ENV) - added)
+
+    def test_failed_agent_has_no_result(self):
+        self.plan(exit=3)  # 올바른 결과 파일을 남겼어도 실패다.
+        self.assertIsNone(self.ask()[0])
+        self.assertIsNotNone(self.seen("tests.finished"))
+        self.codex.unlink()
+        self.assertIsNone(self.ask()[0])
+
+    def test_agent_over_the_limit_is_ended_right_after_waking_up(self):
+        self.plan(seconds=2, says=LEAK)
+        clock = SleepingClock(review.TIMEOUT + 60, lambda: self.running("tests"))
+        with mock.patch.object(review, "time", clock):
+            data, shown = self.ask()
+        self.assertIsNone(data)
+        self.assert_ended_early("tests")
+        self.assertNotIn(LEAK, shown)
+        self.assertEqual([True], [str(log) in shown for log in self.kept_logs()])
+
+    def test_agent_within_the_limit_survives_a_short_sleep(self):
+        self.plan(seconds=1.2)
+        clock = SleepingClock(review.TIMEOUT - 120, lambda: self.running("tests"))
+        with mock.patch.object(review, "time", clock):
+            self.assertEqual(result(finding("advisory")), self.ask()[0])
+
+    def test_one_agent_over_the_limit_leaves_the_review_incomplete(self):
+        self.plan({"security": {"seconds": 3}})
+        returned, ask = [], review.ask_codex
+
+        def counted(*args):
+            data = ask(*args)
+            returned.append(args[0])
+            return data
+
+        clock = SleepingClock(review.TIMEOUT + 60,
+                              lambda: len(returned) >= len(review.NAMES) - 1 and self.running("security"))
+        with mock.patch.object(review, "ask_codex", counted), mock.patch.object(review, "time", clock):
+            code, _ = self.verify()
+        self.assert_ended_early("security")
+        self.assertEqual(2, code)
+        self.assertEqual(["pending", "error"], self.states)
+        self.assertEqual("security", returned[-1])
+        self.assertEqual(1, self.comments[0].count("검증이 끝나지 않음"))
+
+    def test_macos_does_not_idle_sleep_during_the_review(self):
+        self.plan(needs_caffeinate=True)
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(platform, "system", lambda: "Darwin"):
+            code, shown = self.verify()
+        self.assertEqual(0, code, shown)  # caffeinate가 실행 중이어야 가짜 codex가 성공한다.
+        self.assertEqual(["-i", "-w", str(os.getpid())], (self.bin / "seen" / "caffeinate").read_text().split())
+
+    def test_review_continues_without_caffeinate(self):
+        caffeinate = self.bin / "caffeinate"
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(platform, "system", lambda: "Darwin"):
+            executable(caffeinate, "#!/bin/sh\nexit 1\n")
+            self.assertEqual(0, self.verify()[0], "바로 실패함")
+            caffeinate.chmod(0o644)
+            self.assertEqual(0, self.verify()[0], "실행 권한 없음")
+            caffeinate.unlink()
+            self.assertEqual(0, self.verify()[0], "명령 없음")
+
+    def test_failed_log_is_kept_privately_and_never_shown(self):
+        self.plan({"tests": {"exit": 1, "says": LEAK}})
+        code, shown = self.verify()
+        self.assertEqual(2, code)
+        self.assertNotIn(LEAK, shown)
+        logs = self.kept_logs()  # 검증용 임시 폴더는 이미 지워졌다.
+        self.assertEqual(1, len(logs), "로그가 보관되지 않음")
+        self.assertEqual(0o600, stat.S_IMODE(logs[0].stat().st_mode))
+        line = next(line for line in shown.splitlines() if str(logs[0]) in line)
+        self.assertIn(review.NAMES["tests"], line)
+        self.assertEqual(1, len(self.comments))
+        for private in (LEAK, str(self.temp), logs[0].name):
+            self.assertNotIn(private, self.comments[0])
+
+    def test_failure_message_tells_the_kind_of_error(self):
+        kinds = set()
+        for changes in ({"exit": 1}, {"result": "{"}):
+            self.plan(says=LEAK, **changes)
+            data, shown = self.ask()
+            self.assertIsNone(data)
+            self.assertNotIn(LEAK, shown)
+            self.assertIn(review.NAMES["tests"], shown)
+            for log in self.kept_logs():
+                shown = shown.replace(str(log), "")
+            kinds.add(re.sub(r"[\W\d]+", " ", shown))
+        self.assertEqual(2, len(kinds), kinds)
+
+    def test_kept_log_never_overwrites_a_file_or_link(self):
+        self.plan(exit=1, says=LEAK)
+        self.ask()
+        self.assertEqual(1, len(self.kept_logs()), "로그가 보관되지 않음")
+        first, victim = self.kept_logs()[0], self.root / "victim"
+        first.write_text("기존 파일")
+        self.ask()
+        self.assertEqual("기존 파일", first.read_text())
+        self.assertEqual(1, len(self.kept_logs()), "두 번째 로그가 보관되지 않음")
+        first.unlink()
+        first.symlink_to(victim)
+        self.ask()
+        self.assertTrue(first.is_symlink())
+        self.assertFalse(victim.exists(), "링크를 따라가 파일을 만듦")
+        self.assertEqual(2, len(self.kept_logs()), "세 번째 로그가 보관되지 않음")
+
+    def test_missing_log_or_failed_copy_still_yields_no_result(self):
+        self.plan(exit=1, says=LEAK)
+        with self.subTest("로그 없음"):
+            data, shown = self.ask(self.root / "none")
+            self.assertIsNone(data)
+            self.assertIn(review.NAMES["tests"], shown)
+        with self.subTest("보관 실패"), mock.patch.object(tempfile, "tempdir", str(self.codex / "none")):
+            data, shown = self.ask()
+            self.assertIsNone(data)
+            self.assertIn(review.NAMES["tests"], shown)
+            self.assertNotIn(LEAK, shown)
 
 
 class RecordingTest(unittest.TestCase):
