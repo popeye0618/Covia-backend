@@ -9,7 +9,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -24,6 +26,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -38,9 +41,16 @@ class LiveRoomClientTest {
     private static final String SID = "PA_CYMyxsdk7oaa";
     private static final int SILENT = -1;
     private static final int ENDLESS = -2;
+    private static final Reply OK = new Reply(200, null);
+    private static final Reply NOT_FOUND = new Reply(404,
+            "{\"code\":\"not_found\",\"msg\":\"participant does not exist\"}");
+
+    /** 오류 응답은 상태와 본문을 그대로 보내고, 200이면 요청에 맞는 정상 응답을 보낸다. */
+    private record Reply(int status, String body) {
+    }
 
     /** 방 session-33에 member-11이 SID로 접속해 있는 LiveKit이다. */
-    private final Map<String, Integer> replies = new ConcurrentHashMap<>(Map.of(LOOKUP, 200, REMOVAL, 200));
+    private final Map<String, Reply> replies = new ConcurrentHashMap<>(Map.of(LOOKUP, OK, REMOVAL, OK));
     private final List<String> removed = new CopyOnWriteArrayList<>();
     private final List<String> authorizations = new CopyOnWriteArrayList<>();
     private final CountDownLatch finished = new CountDownLatch(1);
@@ -84,7 +94,7 @@ class LiveRoomClientTest {
 
     @Test
     void participantWhoAlreadyLeftNeedsNoRemoval() {
-        replies.put(LOOKUP, 404);
+        replies.put(LOOKUP, NOT_FOUND);
 
         client.disconnect(33, 11, SID);
 
@@ -93,15 +103,31 @@ class LiveRoomClientTest {
 
     @Test
     void participantWhoLeavesBeforeTheRemovalIsNotAnError() {
-        replies.put(REMOVAL, 404);
+        replies.put(REMOVAL, NOT_FOUND);
 
         assertThatCode(() -> client.disconnect(33, 11, SID)).doesNotThrowAnyException();
+    }
+
+    static Stream<Arguments> otherNotFoundReplies() {
+        return Stream.of(LOOKUP, REMOVAL).flatMap(request -> Stream.of(
+                "{\"code\":\"bad_route\",\"msg\":\"route not_found\"}", "404 page not found", "")
+                .map(body -> Arguments.of(request, body)));
+    }
+
+    /** 주소가 잘못되어도 404다. 이미 나간 참가자로 보면 자격 없는 연결이 남는다. */
+    @ParameterizedTest
+    @MethodSource("otherNotFoundReplies")
+    void notFoundForAnyOtherReasonIsReported(String request, String body) {
+        replies.put(request, new Reply(404, body));
+
+        assertThatThrownBy(() -> client.disconnect(33, 11, SID)).isInstanceOf(Exception.class);
+        assertThat(removed).isEmpty();
     }
 
     @ParameterizedTest
     @CsvSource({LOOKUP + ",401", LOOKUP + ",500", REMOVAL + ",401", REMOVAL + ",500"})
     void failureResponseIsReported(String request, int status) {
-        replies.put(request, status);
+        replies.put(request, new Reply(status, "{\"code\":\"error\",\"msg\":\"test\"}"));
 
         assertThatThrownBy(() -> client.disconnect(33, 11, SID)).isInstanceOf(Exception.class);
         assertThat(removed).isEmpty();
@@ -117,7 +143,7 @@ class LiveRoomClientTest {
     @ParameterizedTest
     @CsvSource({LOOKUP + "," + SILENT, REMOVAL + "," + SILENT, LOOKUP + "," + ENDLESS})
     void requestWithoutACompleteResponseIsAbandoned(String request, int behavior) {
-        replies.put(request, behavior);
+        replies.put(request, new Reply(behavior, null));
 
         // 제한 시간은 3초다. HTTP 클라이언트의 기본값 10초에 기대는 구현과 구분한다.
         assertTimeoutPreemptively(Duration.ofSeconds(8), () ->
@@ -137,13 +163,13 @@ class LiveRoomClientTest {
             var target = LivekitRoom.RoomParticipantIdentity.parseFrom(exchange.getRequestBody().readAllBytes());
             authorizations.add(exchange.getRequestHeaders().getFirst("Authorization"));
 
-            int status = replies.getOrDefault(request, 501);
-            if (status == SILENT) {
+            var reply = replies.getOrDefault(request, new Reply(501, ""));
+            if (reply.status() == SILENT) {
                 finished.await();
-            } else if (status == ENDLESS) {
+            } else if (reply.status() == ENDLESS) {
                 sendForever(exchange);
-            } else if (status != 200) {
-                send(exchange, status, "application/json", "{\"code\":\"error\",\"msg\":\"test\"}".getBytes());
+            } else if (reply.status() != 200) {
+                send(exchange, reply.status(), "application/json", reply.body().getBytes());
             } else if (request.equals(LOOKUP)) {
                 send(exchange, 200, "application/protobuf", LivekitModels.ParticipantInfo.newBuilder()
                         .setSid(SID).setIdentity(target.getIdentity()).build().toByteArray());

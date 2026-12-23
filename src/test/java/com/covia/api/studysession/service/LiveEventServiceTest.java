@@ -47,6 +47,7 @@ class LiveEventServiceTest {
     private static final long SESSION = 33;
     private static final UUID RESERVATION = UUID.randomUUID();
     private static final String SID = "PA_CYMyxsdk7oaa";
+    private static final long JOINED_AT_MS = 1_797_987_854_195L;
 
     private final SessionLiveEntryService seats = mock(SessionLiveEntryService.class);
     private final StudySessionRepository sessions = mock(StudySessionRepository.class);
@@ -60,17 +61,17 @@ class LiveEventServiceTest {
 
     @Test
     void joiningWithTheCurrentReservationConfirmsTheSeat() throws Exception {
-        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION)).thenReturn(true);
+        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenReturn(true);
 
         receive(joined(RESERVATION.toString()));
 
-        verify(seats).confirmReservation(USER, STUDY, SESSION, RESERVATION);
+        verify(seats).confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS);
         verifyNoInteractions(rooms);
     }
 
     @Test
     void joiningWithAReservationThatIsNoLongerCurrentIsDisconnected() throws Exception {
-        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION)).thenReturn(false);
+        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenReturn(false);
 
         receive(joined(RESERVATION.toString()));
 
@@ -84,7 +85,7 @@ class LiveEventServiceTest {
     @ParameterizedTest
     @MethodSource("ineligible")
     void joiningWithoutEligibilityIsDisconnected(ErrorCode reason) throws Exception {
-        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION)).thenThrow(new BizException(reason));
+        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenThrow(new BizException(reason));
 
         receive(joined(RESERVATION.toString()));
 
@@ -116,7 +117,7 @@ class LiveEventServiceTest {
     @ParameterizedTest
     @MethodSource("serverErrors")
     void serverErrorWhileConfirmingIsReportedWithoutDisconnecting(RuntimeException error) {
-        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION)).thenThrow(error);
+        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenThrow(error);
 
         assertServerError(() -> receive(joined(RESERVATION.toString())));
         verifyNoInteractions(rooms);
@@ -153,9 +154,9 @@ class LiveEventServiceTest {
         receive(event(event, "session-" + SESSION, "member-" + USER, RESERVATION.toString(), reason));
 
         if (released) {
-            verify(seats).releaseReservation(USER, SESSION, RESERVATION);
+            verify(seats).releaseReservation(USER, SESSION, RESERVATION, JOINED_AT_MS);
         } else {
-            verify(seats).holdReservation(USER, SESSION, RESERVATION);
+            verify(seats).holdReservation(USER, SESSION, RESERVATION, JOINED_AT_MS);
         }
         verifyNoMoreInteractions(seats);
         verifyNoInteractions(rooms);
@@ -173,8 +174,8 @@ class LiveEventServiceTest {
     @ValueSource(strings = {"PARTICIPANT_REMOVED", "CONNECTION_TIMEOUT"})
     void serverErrorWhileLeavingIsReported(String reason) {
         var error = new CannotAcquireLockException("DB 오류");
-        when(seats.releaseReservation(anyLong(), anyLong(), any())).thenThrow(error);
-        when(seats.holdReservation(anyLong(), anyLong(), any())).thenThrow(error);
+        when(seats.releaseReservation(anyLong(), anyLong(), any(), anyLong())).thenThrow(error);
+        when(seats.holdReservation(anyLong(), anyLong(), any(), anyLong())).thenThrow(error);
 
         assertServerError(() -> receive(event("participant_left", "session-" + SESSION, "member-" + USER,
                 RESERVATION.toString(), reason)));
@@ -242,12 +243,12 @@ class LiveEventServiceTest {
     /** 서명은 발급 시각부터 유효하다. LiveKit 서버의 시계가 조금 빨라도 알림을 받아야 한다. */
     @Test
     void eventFromAServerWithASlightlyFastClockIsAccepted() throws Exception {
-        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION)).thenReturn(true);
+        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenReturn(true);
         var body = joined(RESERVATION.toString());
 
         service.handle(LiveWebhook.sign(body, KEY, SECRET, Instant.now().plusSeconds(330)), body);
 
-        verify(seats).confirmReservation(USER, STUDY, SESSION, RESERVATION);
+        verify(seats).confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS);
     }
 
     @Test
@@ -264,7 +265,7 @@ class LiveEventServiceTest {
     }
 
     private static String event(String event, String room, String identity, String metadata, String reason) {
-        return LiveWebhook.participantEvent(event, room, identity, SID, metadata, reason);
+        return LiveWebhook.participantEvent(event, room, identity, SID, JOINED_AT_MS, metadata, reason);
     }
 
     private void assertRejected(ThrowingCallable request, SessionErrorCode code) {

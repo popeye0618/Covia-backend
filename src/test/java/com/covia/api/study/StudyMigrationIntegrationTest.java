@@ -158,5 +158,22 @@ class StudyMigrationIntegrationTest {
         assertThat(db.queryForObject("select status from study_sessions where id=701", String.class)).isEqualTo("IN_PROGRESS");
         assertThat(db.queryForObject("select user_id from session_entry_bans where session_id=701", Long.class)).isEqualTo(2L);
         assertThat(db.queryForObject("select count(*) from session_entry_seats", Integer.class)).isZero();
+
+        db.update("""
+                insert into session_entry_seats(session_id, seat_no, user_id, device_id, reservation_id, expires_at)
+                values (701, 1, 1, uuid(), uuid(), null), (701, 2, 4, uuid(), uuid(), '2026-12-01 01:02:03.456789'),
+                       (701, 3, null, null, null, null)
+                """);
+        var savedSeats = """
+                select session_id, seat_no, user_id, device_id, reservation_id, expires_at
+                from session_entry_seats order by seat_no
+                """;
+        var seatsBefore = db.queryForList(savedSeats);
+        var connections = Flyway.configure().dataSource(source).target("18").load();
+        connections.migrate();
+        connections.validate();
+        assertThat(db.queryForList(savedSeats)).hasSize(3).isEqualTo(seatsBefore);
+        assertThat(db.queryForObject("select count(*) from session_entry_seats where connection_joined_at_ms is null",
+                Integer.class)).isEqualTo(3);
     }
 }

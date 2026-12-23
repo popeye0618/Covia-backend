@@ -87,6 +87,7 @@ class StudySessionIntegrationTest {
     private MockMvc mvc;
     private long leader, member, outsider, study;
     private final List<Long> extraMembers = new ArrayList<>();
+    private static final long JOINED_AT_MS = 1_797_987_854_195L;
     private static final SessionCreateIn EMPTY = new SessionCreateIn("첫 회차","목표",null,null,null,null);
 
     @BeforeEach void fixture() {
@@ -275,10 +276,10 @@ class StudySessionIntegrationTest {
         var reserved = reserve(member, session, UUID.randomUUID());
         studies.leave(member, study);
 
-        fails(() -> liveEntry.confirmReservation(member, study, session, reserved.reservationId()), StudyErrorCode.STUDY_NOT_FOUND);
+        fails(() -> liveEntry.confirmReservation(member, study, session, reserved.reservationId(), JOINED_AT_MS), StudyErrorCode.STUDY_NOT_FOUND);
         assertThat(db.queryForObject("select expires_at is not null from session_entry_seats where session_id=? and user_id=?",
                 Boolean.class, session, member)).isTrue();
-        assertThat(liveEntry.releaseReservation(member, session, reserved.reservationId())).isTrue();
+        assertThat(liveEntry.releaseReservation(member, session, reserved.reservationId(), JOINED_AT_MS)).isTrue();
     }
 
     @ParameterizedTest
@@ -318,7 +319,7 @@ class StudySessionIntegrationTest {
                 select count(*) from session_entry_seats where session_id=? and user_id is not null
                 """, Integer.class, session)).isEqualTo(6);
 
-        assertThat(liveEntry.releaseReservation(member, session, replacement.reservationId())).isTrue();
+        assertThat(liveEntry.releaseReservation(member, session, replacement.reservationId(), JOINED_AT_MS)).isTrue();
         reserve(results.getFirst().equals("OK") ? second : first, session, UUID.randomUUID());
     }
 
@@ -383,11 +384,11 @@ class StudySessionIntegrationTest {
         sessions.start(leader, study, session);
         var originalDevice = UUID.randomUUID();
         var original = reserve(member, session, originalDevice);
-        assertThat(liveEntry.confirmReservation(leader, study, session, original.reservationId())).isFalse();
+        assertThat(liveEntry.confirmReservation(leader, study, session, original.reservationId(), JOINED_AT_MS)).isFalse();
         assertThat(reserve(member, session, originalDevice)).isEqualTo(original);
-        assertThat(liveEntry.confirmReservation(member, study, session, original.reservationId())).isTrue();
-        assertThat(liveEntry.confirmReservation(member, study, session, original.reservationId())).isTrue();
-        assertThat(liveEntry.confirmReservation(leader, study, session, original.reservationId())).isFalse();
+        assertThat(liveEntry.confirmReservation(member, study, session, original.reservationId(), JOINED_AT_MS)).isTrue();
+        assertThat(liveEntry.confirmReservation(member, study, session, original.reservationId(), JOINED_AT_MS)).isTrue();
+        assertThat(liveEntry.confirmReservation(leader, study, session, original.reservationId(), JOINED_AT_MS)).isFalse();
         assertThat(liveEntry.join(member, study, session, false, originalDevice, null))
                 .isEqualTo(new SessionSeatDecision.Connected(original.reservationId()));
 
@@ -397,12 +398,12 @@ class StudySessionIntegrationTest {
         assertThat(liveEntry.join(member, study, session, false, nextDevice, challenge.currentReservationId())).isEqualTo(next);
         assertThat(liveEntry.join(member, study, session, false, UUID.randomUUID(), original.reservationId()))
                 .isEqualTo(new SessionSeatDecision.SwitchRequired(next.reservationId()));
-        assertThat(liveEntry.confirmReservation(member, study, session, original.reservationId())).isFalse();
-        assertThat(liveEntry.releaseReservation(member, session, original.reservationId())).isFalse();
-        assertThat(liveEntry.releaseReservation(leader, session, next.reservationId())).isFalse();
+        assertThat(liveEntry.confirmReservation(member, study, session, original.reservationId(), JOINED_AT_MS)).isFalse();
+        assertThat(liveEntry.releaseReservation(member, session, original.reservationId(), JOINED_AT_MS)).isFalse();
+        assertThat(liveEntry.releaseReservation(leader, session, next.reservationId(), JOINED_AT_MS)).isFalse();
         assertThat(reserve(member, session, nextDevice)).isEqualTo(next);
-        assertThat(liveEntry.releaseReservation(member, session, next.reservationId())).isTrue();
-        assertThat(liveEntry.releaseReservation(member, session, next.reservationId())).isFalse();
+        assertThat(liveEntry.releaseReservation(member, session, next.reservationId(), JOINED_AT_MS)).isTrue();
+        assertThat(liveEntry.releaseReservation(member, session, next.reservationId(), JOINED_AT_MS)).isFalse();
         fails(() -> liveEntry.join(member, study, session, false, UUID.randomUUID(), next.reservationId()),
                 SessionErrorCode.RESERVATION_EXPIRED);
     }
@@ -419,19 +420,19 @@ class StudySessionIntegrationTest {
         for (int i = 0; i < 5; i++) {
             var user = addMember();
             var reserved = reserve(user, session, UUID.randomUUID());
-            assertThat(liveEntry.confirmReservation(user, study, session, reserved.reservationId())).isTrue();
+            assertThat(liveEntry.confirmReservation(user, study, session, reserved.reservationId(), JOINED_AT_MS)).isTrue();
         }
         long waiting = addMember();
         fails(() -> reserve(waiting, session, UUID.randomUUID()), SessionErrorCode.ROOM_FULL);
         db.update("update session_entry_seats set expires_at=utc_timestamp(6) where session_id=? and user_id=?",
                 session, member);
-        assertThat(liveEntry.confirmReservation(member, study, session, pending.reservationId())).isFalse();
+        assertThat(liveEntry.confirmReservation(member, study, session, pending.reservationId(), JOINED_AT_MS)).isFalse();
         var acquired = reserve(waiting, session, UUID.randomUUID());
-        assertThat(liveEntry.releaseReservation(member, session, pending.reservationId())).isFalse();
-        assertThat(liveEntry.confirmReservation(waiting, study, session, acquired.reservationId())).isTrue();
+        assertThat(liveEntry.releaseReservation(member, session, pending.reservationId(), JOINED_AT_MS)).isFalse();
+        assertThat(liveEntry.confirmReservation(waiting, study, session, acquired.reservationId(), JOINED_AT_MS)).isTrue();
         sessions.end(leader, study, session);
         assertThat(db.queryForObject("select count(*) from session_entry_seats where session_id=?", Integer.class, session)).isZero();
-        assertThat(liveEntry.confirmReservation(waiting, study, session, acquired.reservationId())).isFalse();
+        assertThat(liveEntry.confirmReservation(waiting, study, session, acquired.reservationId(), JOINED_AT_MS)).isFalse();
     }
 
     @Test
@@ -445,7 +446,7 @@ class StudySessionIntegrationTest {
 
         fails(() -> liveEntry.join(member, study, session, false, UUID.randomUUID(), null), SessionErrorCode.ENTRY_BANNED);
         fails(() -> liveEntry.join(member, study, session, true, UUID.randomUUID(), null), SessionErrorCode.ENTRY_BANNED);
-        fails(() -> liveEntry.confirmReservation(member, study, session, reserved.reservationId()), SessionErrorCode.ENTRY_BANNED);
+        fails(() -> liveEntry.confirmReservation(member, study, session, reserved.reservationId(), JOINED_AT_MS), SessionErrorCode.ENTRY_BANNED);
         liveEntry.join(otherMember, study, session, false, UUID.randomUUID(), null);
         assertThat(studies.detail(member, study).myRole()).isEqualTo(StudyRole.MEMBER);
 

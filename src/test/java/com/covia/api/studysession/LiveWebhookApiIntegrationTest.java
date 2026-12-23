@@ -33,6 +33,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.WebApplicationContext;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -40,12 +41,13 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -91,15 +93,19 @@ class LiveWebhookApiIntegrationTest {
     private long session;
     private final List<Long> accounts = new ArrayList<>();
 
-    /** 발급된 참가 토큰으로 맺은 연결. 다시 접속하면 sid만 달라진다. */
+    /** 발급된 참가 토큰으로 맺은 연결. 다시 접속하면 sid가 달라지고 접속 시각이 커진다. */
     private record Connection(long userId, UUID reservationId, String token, String room, String identity,
-                              String metadata, String sid) {
-        Connection reconnected() {
-            return new Connection(userId, reservationId, token, room, identity, metadata, newSid());
+                              String metadata, String sid, long joinedAtMs) {
+        private static final AtomicLong CLOCK = new AtomicLong(1_797_987_854_195L);
+
+        Connection(long userId, UUID reservationId, String token, String room, String identity, String metadata) {
+            // 같은 초에 다시 접속해도 구분되도록 1ms씩만 늘린다.
+            this(userId, reservationId, token, room, identity, metadata,
+                    "PA_" + UUID.randomUUID(), CLOCK.incrementAndGet());
         }
 
-        static String newSid() {
-            return "PA_" + UUID.randomUUID();
+        Connection reconnected() {
+            return new Connection(userId, reservationId, token, room, identity, metadata);
         }
     }
 
@@ -146,7 +152,7 @@ class LiveWebhookApiIntegrationTest {
         assertHeldForTwoMinutes(first);
         accepts(event("participant_joined", second, null));
 
-        assertConfirmed(first);
+        assertConfirmed(second);
         verifyNoInteractions(rooms);
     }
 
@@ -168,12 +174,13 @@ class LiveWebhookApiIntegrationTest {
         assertThat(seatOf(member)).isEqualTo(held);
 
         expireAfterSeconds(member, -1);
-        var next = connect(waiting);
+        var expired = seatOf(member);
         var late = lost.reconnected();
         accepts(event("participant_joined", late, null));
-
         verify(rooms).disconnect(session, member, late.sid());
-        assertConfirmed(next);
+        assertThat(seatOf(member)).isEqualTo(expired);
+
+        assertConfirmed(connect(waiting));
         assertThat(hasSeat(member)).isFalse();
     }
 
@@ -212,7 +219,8 @@ class LiveWebhookApiIntegrationTest {
         accepts(event("participant_joined", current, null));
         accepts(event("participant_left", old, "CONNECTION_TIMEOUT"));
         accepts(event("participant_left", old, "PARTICIPANT_REMOVED"));
-        assertThat(liveEntry.holdReservation(member, session, old.reservationId())).isFalse();
+        assertThat(liveEntry.holdReservation(
+                member, session, old.reservationId(), old.joinedAtMs())).isFalse();
         assertConfirmed(current);
     }
 
@@ -233,7 +241,7 @@ class LiveWebhookApiIntegrationTest {
     }
 
     @Test
-    void lostConnectionOfAWithdrawnMemberStillHoldsAndThenFreesTheSeat() throws Exception {
+    void lostConnectionOfAWithdrawnMemberStillHoldsTheSeat() throws Exception {
         var connection = connect(member);
         db.update("update users set status='WITHDRAWN' where id=?", member);
 
@@ -243,15 +251,104 @@ class LiveWebhookApiIntegrationTest {
     }
 
     @Test
-    void failedFirstConnectionDoesNotExtendTheReservation() throws Exception {
-        var connection = enter(member);
+    void connectionThatEndedBeforeItsJoinIsProcessedNeitherExtendsNorConfirmsTheReservation() throws Exception {
+        var ended = enter(member);
         expireAfterSeconds(member, 30);
-        var reserved = seatOf(member);
+        var expiresAt = seatOf(member).get("expires_at");
 
-        accepts(event("participant_connection_aborted", connection, "JOIN_FAILURE"));
-        assertThat(liveEntry.holdReservation(member, session, connection.reservationId())).isFalse();
+        assertThat(liveEntry.holdReservation(member, session, ended.reservationId(), ended.joinedAtMs())).isFalse();
+        accepts(event("participant_connection_aborted", ended, "JOIN_FAILURE"));
+        accepts(event("participant_joined", ended, null));
 
-        assertThat(seatOf(member)).isEqualTo(reserved);
+        verify(rooms).disconnect(session, member, ended.sid());
+        assertThat(seatOf(member)).containsEntry("expires_at", expiresAt)
+                .containsEntry("connection_joined_at_ms", ended.joinedAtMs());
+
+        var next = ended.reconnected();
+        accepts(event("participant_joined", next, null));
+        assertConfirmed(next);
+    }
+
+    @Test
+    void lateJoinOfAnEndedConnectionDoesNotConfirmTheHeldSeatAgain() throws Exception {
+        var ended = connect(member);
+        accepts(event("participant_left", ended, "CONNECTION_TIMEOUT"));
+        var held = seatOf(member);
+
+        accepts(event("participant_joined", ended, null));
+
+        assertThat(seatOf(member)).isEqualTo(held);
+        verify(rooms).disconnect(session, member, ended.sid());
+    }
+
+    @Test
+    void lateEventsOfAnOlderConnectionDoNotChangeTheSeatOfTheNewerOne() throws Exception {
+        var older = connect(member);
+        var newer = older.reconnected();
+        accepts(event("participant_joined", newer, null));
+        assertConfirmed(newer);
+
+        accepts(event("participant_left", older, "DUPLICATE_IDENTITY"));
+        assertConfirmed(newer);
+        accepts(event("participant_left", older, "PARTICIPANT_REMOVED"));
+        assertConfirmed(newer);
+        verifyNoInteractions(rooms);
+        accepts(event("participant_joined", older, null));
+        assertConfirmed(newer);
+        verify(rooms).disconnect(session, member, older.sid());
+
+        // 새 연결까지 끊겨 보류 중일 때도 옛 연결의 알림은 자리를 확정하거나 비우지 않는다.
+        accepts(event("participant_left", newer, "CONNECTION_TIMEOUT"));
+        var held = seatOf(member);
+        accepts(event("participant_joined", older, null));
+        accepts(event("participant_left", older, "PARTICIPANT_REMOVED"));
+        assertThat(seatOf(member)).isEqualTo(held);
+    }
+
+    /** 새 연결의 joined보다 left가 먼저 처리된 경우다. */
+    @Test
+    void newerConnectionThatAlreadyEndedHoldsTheConfirmedSeat() throws Exception {
+        var newer = connect(member).reconnected();
+
+        accepts(event("participant_left", newer, "CONNECTION_TIMEOUT"));
+
+        assertHeldForTwoMinutes(newer);
+    }
+
+    @Test
+    void newReservationsAndEmptySeatsHaveNoConnectionRecord() throws Exception {
+        var first = connect(member);
+        var switched = enter(member, UUID.randomUUID(), first.reservationId());
+        assertThat(seatOf(member)).containsEntry("connection_joined_at_ms", null);
+
+        accepts(event("participant_joined", switched, null));
+        accepts(event("participant_left", switched, "PARTICIPANT_REMOVED"));
+        assertThat(hasSeat(member)).isFalse();
+        assertThat(db.queryForObject("""
+                select count(*) from session_entry_seats where session_id=? and connection_joined_at_ms is not null
+                """, Integer.class, session)).isZero();
+
+        var lost = connect(member);
+        var seatNo = seatOf(member).get("seat_no");
+        accepts(event("participant_left", lost, "CONNECTION_TIMEOUT"));
+        expireAfterSeconds(member, -1);
+        long next = addMember();
+        enter(next);
+        assertThat(seatOf(next)).containsEntry("seat_no", seatNo).containsEntry("connection_joined_at_ms", null);
+    }
+
+    /** V18 이전에 확정된 자리에는 연결 기록이 없다. */
+    @Test
+    void seatConfirmedBeforeConnectionsWereRecordedCanBeHeldOrReleased() throws Exception {
+        var held = connect(member);
+        var released = connect(addMember());
+        db.update("update session_entry_seats set connection_joined_at_ms=null where session_id=?", session);
+
+        accepts(event("participant_left", held, "CONNECTION_TIMEOUT"));
+        accepts(event("participant_left", released, "PARTICIPANT_REMOVED"));
+
+        assertHeldForTwoMinutes(held);
+        assertThat(hasSeat(released.userId())).isFalse();
     }
 
     @Test
@@ -267,7 +364,7 @@ class LiveWebhookApiIntegrationTest {
     @Test
     void failedDisconnectIsAServerErrorSoThatTheRepeatedEventCanSucceed() throws Exception {
         var connection = connect(member).reconnected();
-        liveEntry.releaseReservation(member, session, connection.reservationId());
+        liveEntry.releaseReservation(member, session, connection.reservationId(), connection.joinedAtMs());
         var joined = event("participant_joined", connection, null);
         doThrow(new IllegalStateException("LiveKit 요청 실패")).when(rooms).disconnect(anyLong(), anyLong(), any());
 
@@ -281,7 +378,7 @@ class LiveWebhookApiIntegrationTest {
     @Test
     void disconnectRunsOutsideADatabaseTransaction() throws Exception {
         var connection = enter(member);
-        liveEntry.releaseReservation(member, session, connection.reservationId());
+        liveEntry.releaseReservation(member, session, connection.reservationId(), connection.joinedAtMs());
         var inTransaction = new AtomicBoolean(true);
         doAnswer(call -> {
             inTransaction.set(TransactionSynchronizationManager.isActualTransactionActive());
@@ -344,10 +441,15 @@ class LiveWebhookApiIntegrationTest {
         try (var worker = Executors.newSingleThreadExecutor()) {
             var hold = transactions.execute(status -> {
                 db.queryForObject("select id from study_sessions where id=? for update", Long.class, session);
-                var pending = worker.submit(() ->
-                        liveEntry.holdReservation(member, session, connection.reservationId()));
-                // 회차를 잠근 동안에는 끝나지 않고, 기다리면서 자리를 먼저 잠그지도 않는다.
-                assertThatThrownBy(() -> pending.get(1, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+                var pending = worker.submit(() -> liveEntry.holdReservation(
+                        member, session, connection.reservationId(), connection.joinedAtMs()));
+                // 보류 요청이 이 트랜잭션의 잠금을 기다리기 시작한 뒤, 자리를 먼저 잠그지 않았는지 확인한다.
+                await().pollInSameThread().pollInterval(Duration.ofMillis(20)).atMost(Duration.ofSeconds(10))
+                        .failFast("회차의 잠금을 기다리지 않고 끝났다", pending::isDone)
+                        .until(() -> db.queryForObject("""
+                                select count(*) from performance_schema.data_lock_waits
+                                where blocking_thread_id=ps_current_thread_id()
+                                """, Integer.class) > 0);
                 assertThatCode(() -> db.queryForList(
                         "select seat_no from session_entry_seats where session_id=? for update nowait", session))
                         .doesNotThrowAnyException();
@@ -377,7 +479,7 @@ class LiveWebhookApiIntegrationTest {
         var claims = LiveTokenVerifier.verify(out.participantToken(), SECRET);
         return new Connection(userId, out.reservationId(), out.participantToken(),
                 (String) ((Map<?, ?>) claims.get("video")).get("room"), (String) claims.get("sub"),
-                (String) claims.get("metadata"), Connection.newSid());
+                (String) claims.get("metadata"));
     }
 
     private Connection enter(long userId) throws Exception {
@@ -407,7 +509,7 @@ class LiveWebhookApiIntegrationTest {
 
     private Map<String, Object> seatOf(long userId) {
         return db.queryForMap("""
-                select seat_no, device_id, reservation_id, expires_at from session_entry_seats
+                select seat_no, device_id, reservation_id, expires_at, connection_joined_at_ms from session_entry_seats
                 where session_id=? and user_id=?
                 """, session, userId);
     }
@@ -419,11 +521,13 @@ class LiveWebhookApiIntegrationTest {
 
     private void assertConfirmed(Connection connection) {
         assertThat(seatOf(connection.userId())).containsEntry("reservation_id", connection.reservationId().toString())
-                .containsEntry("expires_at", null);
+                .containsEntry("expires_at", null)
+                .containsEntry("connection_joined_at_ms", connection.joinedAtMs());
     }
 
     private void assertHeldForTwoMinutes(Connection connection) {
-        assertThat(seatOf(connection.userId())).containsEntry("reservation_id", connection.reservationId().toString());
+        assertThat(seatOf(connection.userId())).containsEntry("reservation_id", connection.reservationId().toString())
+                .containsEntry("connection_joined_at_ms", connection.joinedAtMs());
         assertThat(db.queryForObject("""
                 select timestampdiff(second, utc_timestamp(6), expires_at) from session_entry_seats
                 where session_id=? and user_id=?
@@ -443,7 +547,7 @@ class LiveWebhookApiIntegrationTest {
 
     private static String event(String event, Connection connection, String reason) {
         return LiveWebhook.participantEvent(event, connection.room(), connection.identity(), connection.sid(),
-                connection.metadata(), reason);
+                connection.joinedAtMs(), connection.metadata(), reason);
     }
 
     private static String sign(String body) throws Exception {
