@@ -25,7 +25,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
@@ -57,6 +59,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "app.livekit.api-key=" + LiveJoinApiIntegrationTest.KEY,
         "app.livekit.api-secret=" + LiveJoinApiIntegrationTest.SECRET
 })
+// 예약 실행은 이 테스트의 범위가 아니다. 실행되면 존재하지 않는 LiveKit을 호출하고 다른 테스트의 작업을 미룬다.
+@MockitoBean(types = TaskScheduler.class)
 class LiveJoinApiIntegrationTest {
     static final String URL = "wss://live.example.test";
     static final String KEY = "test-only-api-key";
@@ -265,6 +269,20 @@ class LiveJoinApiIntegrationTest {
                     {"deviceId":"%s","confirmedReservationId":"%s"}
                     """.formatted(UUID.randomUUID(), original.get("reservation_id"))), SessionErrorCode.LIVE_UNAVAILABLE);
             assertThat(seatOf(session, member)).isEqualTo(original);
+        }
+
+        @Test
+        void leavingFreesTheSeatWithoutSettings() throws Exception {
+            long session = startSession(study);
+            reserve(member, session);
+
+            mvc.perform(post("/api/studies/{study}/sessions/{session}/live/leave", study, session)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"reservationId\":\"%s\"}".formatted(reservationOf(session, member)))
+                            .with(login(member)).with(csrf()))
+                    .andExpect(status().isOk());
+
+            assertThat(occupiedSeats(session)).isZero();
         }
 
         @Test

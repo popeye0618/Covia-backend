@@ -5,6 +5,7 @@ import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.FlywayException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
@@ -175,5 +176,24 @@ class StudyMigrationIntegrationTest {
         assertThat(db.queryForList(savedSeats)).hasSize(3).isEqualTo(seatsBefore);
         assertThat(db.queryForObject("select count(*) from session_entry_seats where connection_joined_at_ms is null",
                 Integer.class)).isEqualTo(3);
+
+        db.update("update session_entry_seats set connection_joined_at_ms=1797987854195 where seat_no=1");
+        var connectedSeats = db.queryForList("select * from session_entry_seats order by seat_no");
+        var disconnects = Flyway.configure().dataSource(source).target("19").load();
+        disconnects.migrate();
+        disconnects.validate();
+        assertThat(db.queryForList("select * from session_entry_seats order by seat_no")).isEqualTo(connectedSeats);
+        assertThat(db.queryForObject("select count(*) from live_disconnect_tasks", Integer.class)).isZero();
+
+        // 같은 회원의 작업은 여러 개일 수 있고, 회원이 없으면 방 삭제다. 시각을 주지 않으면 바로 처리할 때가 된다.
+        db.update("insert into live_disconnect_tasks(session_id, user_id) values (701, 1), (701, 1), (701, null)");
+        assertThat(db.queryForObject("select count(*) from live_disconnect_tasks where next_attempt_at <= current_timestamp(6)",
+                Integer.class)).isEqualTo(3);
+        assertThatThrownBy(() -> db.update("insert into live_disconnect_tasks(session_id, user_id) values (701, 999)"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> db.update("insert into live_disconnect_tasks(session_id) values (999)"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        db.update("delete from study_sessions where id=701");
+        assertThat(db.queryForObject("select count(*) from live_disconnect_tasks", Integer.class)).isZero();
     }
 }

@@ -25,6 +25,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.HttpMethod;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -72,6 +73,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "app.livekit.api-key=" + LiveWebhookApiIntegrationTest.KEY,
         "app.livekit.api-secret=" + LiveWebhookApiIntegrationTest.SECRET
 })
+// 예약 실행이 아래 LiveRoomClient mock을 함께 부르면 호출 검증이 가끔 실패하므로 멈춘다.
+@MockitoBean(types = TaskScheduler.class)
 class LiveWebhookApiIntegrationTest {
     static final String KEY = "test-only-api-key";
     static final String SECRET = "test-only-api-secret-that-is-not-used-anywhere-else";

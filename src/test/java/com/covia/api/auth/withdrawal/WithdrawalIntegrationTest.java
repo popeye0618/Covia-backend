@@ -3,6 +3,9 @@ package com.covia.api.auth.withdrawal;
 import com.covia.api.auth.repository.WithdrawalSessionCleanupTasks;
 import com.covia.api.study.dto.StudyCreateIn;
 import com.covia.api.study.service.StudyService;
+import com.covia.api.studysession.dto.SessionCreateIn;
+import com.covia.api.studysession.service.SessionLiveEntryService;
+import com.covia.api.studysession.service.SessionService;
 import com.covia.api.user.api.UserRegistration;
 import com.covia.api.auth.service.WithdrawalSessionCleanupService;
 import com.covia.api.user.api.UserAccountAccess;
@@ -51,7 +54,12 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest(properties = "spring.session.data.redis.namespace=covia:withdrawal-test:${random.uuid}")
+@SpringBootTest(properties = {
+        "spring.session.data.redis.namespace=covia:withdrawal-test:${random.uuid}",
+        "app.study-session.start-enabled=true",
+        // LiveKit이 없으면 끊기 작업이 처리되지 않고 남는다.
+        "app.livekit.url="
+})
 class WithdrawalIntegrationTest {
 
     private static final String PASSWORD = "Example_1234";
@@ -60,6 +68,8 @@ class WithdrawalIntegrationTest {
     @Autowired WebApplicationContext context;
     @Autowired UserRegistration signup;
     @Autowired StudyService studies;
+    @Autowired SessionService studySessions;
+    @Autowired SessionLiveEntryService liveEntry;
     @Autowired UserRepository users;
     @Autowired JdbcTemplate jdbc;
     @Autowired PasswordEncoder encoder;
@@ -120,6 +130,35 @@ class WithdrawalIntegrationTest {
     }
 
     @Test
+    void leavesTheLiveSessionOfEveryJoinedStudy() throws Exception {
+        long leader = register(UUID.randomUUID() + "@example.test");
+        long seated = study(leader, owner);
+        long seatedSession = startSession(leader, seated);
+        enter(owner, seated, seatedSession);
+        enter(leader, seated, seatedSession);
+        long otherSeated = study(leader, owner);
+        long otherSeatedSession = startSession(leader, otherSeated);
+        enter(owner, otherSeated, otherSeatedSession);
+        long withoutSeat = study(leader, owner);
+        long withoutSeatSession = startSession(leader, withoutSeat);
+        long notLive = study(leader, owner);
+        studySessions.end(leader, notLive, startSession(leader, notLive));
+        long alreadyLeft = study(leader, owner);
+        startSession(leader, alreadyLeft);
+        jdbc.update("update study_members set member_status='LEFT', left_at=now() where study_id=? and user_id=?",
+                alreadyLeft, owner);
+
+        withdraw(login(), PASSWORD).andExpect(status().isOk());
+
+        assertThat(jdbc.queryForList("select session_id from session_entry_seats where user_id=?", Long.class, owner)).isEmpty();
+        assertThat(jdbc.queryForList("select session_id from session_entry_seats where user_id=?", Long.class, leader))
+                .containsExactly(seatedSession);
+        // 알림을 잃으면 자리 없이 접속해 있을 수 있어, 자리가 없어도 진행 중 회차면 끊는다.
+        assertThat(disconnectTasks(owner)).containsExactlyInAnyOrder(seatedSession, otherSeatedSession, withoutSeatSession);
+        assertThat(disconnectTasks(leader)).isEmpty();
+    }
+
+    @Test
     void rejectsWrongPasswordAndRefusesToOrphanAnActiveStudy() throws Exception {
         Cookie browser = login();
         long other = register(UUID.randomUUID() + "@example.test");
@@ -168,10 +207,15 @@ class WithdrawalIntegrationTest {
         Cookie browser = login();
         long other = register(UUID.randomUUID() + "@example.test");
         long joined = study(other, owner);
+        long session = startSession(other, joined);
+        enter(owner, joined, session);
         doThrow(new DataAccessResourceFailureException("injected")).when(tasks).enqueue(owner);
         withdraw(browser, PASSWORD).andExpect(status().isInternalServerError());
 
         assertThat(memberStatus(joined, owner)).isEqualTo("ACTIVE");
+        assertThat(jdbc.queryForList("select session_id from session_entry_seats where user_id=?", Long.class, owner))
+                .containsExactly(session);
+        assertThat(disconnectTasks(owner)).isEmpty();
         assertThat(users.findById(owner).orElseThrow().getStatus().name()).isEqualTo("ACTIVE");
         assertThat(login()).isNotNull();
     }
@@ -308,6 +352,21 @@ class WithdrawalIntegrationTest {
         long studyId = studies.create(creator, new StudyCreateIn("스터디", "학습", null, null)).id();
         jdbc.update("insert into study_members(study_id, user_id) values (?, ?)", studyId, other);
         return studyId;
+    }
+
+    private long startSession(long leader, long studyId) {
+        long session = studySessions.create(leader, studyId, UUID.randomUUID(),
+                new SessionCreateIn("회차", "목표", null, null, null, null)).id();
+        studySessions.start(leader, studyId, session);
+        return session;
+    }
+
+    private void enter(long userId, long studyId, long session) {
+        liveEntry.join(userId, studyId, session, false, UUID.randomUUID(), null);
+    }
+
+    private List<Long> disconnectTasks(long userId) {
+        return jdbc.queryForList("select session_id from live_disconnect_tasks where user_id=?", Long.class, userId);
     }
 
     private String memberStatus(long studyId, long userId) {
