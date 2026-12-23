@@ -4,8 +4,10 @@ import os
 import re
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 
 MARKER = "<!-- covia-merge -->"
+KST = timezone(timedelta(hours=9))
 # 여기에 맞는 파일만 자동 머지한다. 새로운 위치의 파일은 기본으로 사람이 확인한다.
 AUTO = re.compile(r"^src/test/|^src/main/resources/templates/|^src/main/java/com/covia/api/(?!auth/|user/)[^/]+/")
 # 허용된 위치 안에서도 이름으로 알 수 있는 인증·설정·마이그레이션은 사람이 확인한다.
@@ -47,10 +49,11 @@ def file_list(files):
     return "\n".join(lines)
 
 
-def notice(api, pull, text):
+def notice(api, pull, ai, text):
     comments = f"{api}/issues/{pull['number']}/comments"
     found = gh("api", "--paginate", comments, "--jq", ".[] | {id, body, login: .user.login}")
-    body = f"{MARKER}\n{text}\n\n기준 커밋 `{pull['head']['sha'][:7]}`"
+    reviewed = datetime.fromisoformat(ai["created_at"].replace("Z", "+00:00")).astimezone(KST)
+    body = f"{MARKER}\n{text}\n\n기준 커밋 `{pull['head']['sha'][:7]}` · AI 검증 {reviewed:%Y-%m-%d %H:%M:%S}"
     previous = []
     already_posted = False
     for line in found.splitlines():
@@ -107,22 +110,22 @@ def main(repo, sha):
     title = "## 검증 통과 · 수동 머지 대상\n\n"
     # 파일 목록 API는 3,000개까지만 준다. 전부 확인하지 못하면 자동 머지하지 않는다.
     if len(files) != pull["changed_files"]:
-        notice(api, pull, title + "변경 파일을 모두 확인하지 못했습니다.")
+        notice(api, pull, ai, title + "변경 파일을 모두 확인하지 못했습니다.")
         return "사람 확인"
     if AI_HUMAN in (ai["description"] or ""):
-        notice(api, pull, title + "수동 머지 사유는 AI 검증 댓글에 있습니다.")
+        notice(api, pull, ai, title + "수동 머지 사유는 AI 검증 댓글에 있습니다.")
         return "사람 확인"
     reasons = needs_human(files)
     if reasons:
-        notice(api, pull, title + file_list(reasons))
+        notice(api, pull, ai, title + file_list(reasons))
         return "사람 확인"
 
     try:
         gh("pr", "merge", str(number), "--repo", repo, "--rebase", "--match-head-commit", sha)
     except RuntimeError:
-        notice(api, pull, "## 검증 통과 · 자동 머지 실패\n\n"
-                          "브랜치가 최신 main보다 뒤처졌거나 충돌이 있을 수 있습니다. "
-                          "오류 로그는 GitHub Actions의 ‘PR 머지’ 워크플로에 있습니다.")
+        notice(api, pull, ai, "## 검증 통과 · 자동 머지 실패\n\n"
+                              "브랜치가 최신 main보다 뒤처졌거나 충돌이 있을 수 있습니다. "
+                              "오류 로그는 GitHub Actions의 ‘PR 머지’ 워크플로에 있습니다.")
         raise
 
     branch = pull["head"]["ref"]
