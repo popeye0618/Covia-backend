@@ -4,17 +4,19 @@ import io
 import json
 import os
 import re
+import time
 import unittest
 from unittest import mock
 
 import merge
 import review
-from test_review import GUIDANCE
+from test_review import GUIDANCE, sends_input
 
 SHA = "abc"
 REPO = "o/r"
 API = "src/main/java/com/covia/api/"
 BRANCH = "feat/화상-입장"
+REVIEWED, REVIEWED_KST = "2026-12-23T03:50:35Z", "2026-12-23 12:50:35"  # AI 검증이 끝난 시각
 BOT = "github-actions[bot]"
 # GitHub GraphQL의 updateRefs 입력 이름과 타입
 REF_UPDATE = {"repositoryId": "ID", "name": "GitRefname", "beforeOid": "GitObjectID", "afterOid": "GitObjectID"}
@@ -52,9 +54,11 @@ class PathTest(unittest.TestCase):
 class MergeTest(unittest.TestCase):
     def execute(self, ci="success", ai="success", files=(API + "study/A.java",), count=None, merge_fails=False,
                 description="통과", url=f"https://github.com/{REPO}/pull/7", later=None, runs=None, old=(),
-                branch=BRANCH, remote=SHA, delete_fails=None, stuck=False, post_fails=False, **pull):
+                branch=BRANCH, remote=SHA, delete_fails=None, stuck=False, post_fails=False,
+                reviewed=REVIEWED, **pull):
         """remote: 머지 직후 원격 브랜치의 커밋. None이면 이미 삭제됐다. self.requests에는 브랜치에 닿은 요청이 남는다.
-        old: PR에 이미 있는 댓글. stuck: 댓글을 지우지 못한다. post_fails: 댓글을 쓰지 못한다. self.left에는 끝난 뒤의 댓글이 남는다."""
+        old: PR에 이미 있는 댓글. stuck: 댓글을 지우지 못한다. post_fails: 댓글을 쓰지 못한다. self.left에는 끝난 뒤의 댓글이 남는다.
+        reviewed: AI 검증 상태를 기록한 시각."""
         self.calls, self.comments, self.requests, self.remote = [], [], [], SHA
         self.left, self.deleted = list(old), []
         info = {"number": 7, "state": "open", "draft": False,
@@ -86,7 +90,8 @@ class MergeTest(unittest.TestCase):
                                                      for n, c in runs]})
             if path.endswith(f"/commits/{SHA}/status"):
                 return json.dumps({"statuses": [{"context": "ai-review", "state": ai, "target_url": url,
-                                                 "description": description}] if ai else []})
+                                                 "description": description, "created_at": reviewed,
+                                                 "updated_at": "2020-01-01T00:00:00Z"}] if ai else []})
             if path.endswith("/files"):
                 return "\n".join(json.dumps({"filename": f}) for f in files)
             if path.endswith("/pulls/7"):
@@ -108,13 +113,13 @@ class MergeTest(unittest.TestCase):
                 raise RuntimeError("gh api: 댓글을 지우지 못함")
             self.left = [c for c in self.left if c["id"] != self.deleted[-1][0]]
             return ""
-        if ("--input", "-") in zip(args, args[1:]):  # 없으면 gh는 본문을 보내지 않고 목록을 조회한다.
+        if sends_input(args):  # 아니면 목록을 조회한다.
             self.assertEqual(f"repos/{REPO}/issues/7/comments", path, "수정하면 알림이 가지 않는다")
             if post_fails:
                 raise RuntimeError("gh api: 댓글을 쓰지 못함")
             body = json.loads(text)["body"]
             self.comments.append((args, body))
-            self.left.append(existing(99, body))
+            self.left.append(existing(max([98, *(c["id"] for c in self.left)]) + 1, body))
             return "" if "--silent" in args else json.dumps(self.left[-1])
         self.assertEqual(f"repos/{REPO}/issues/7/comments", path, "다른 PR의 댓글까지 조회함")
         self.assertIn("--paginate", args)
@@ -194,7 +199,8 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(1, len(self.comments))
         body = self.comments[0][1]
         self.assertEqual([merge.MARKER, f"## {title}"], [line for line in body.splitlines() if line][:2])
-        for word in (f"기준 커밋 `{SHA[:7]}`", *words):
+        self.assertEqual(f"기준 커밋 `{SHA[:7]}` · AI 검증 {REVIEWED_KST}", body.splitlines()[-1])
+        for word in words:
             self.assertIn(word, body)
         self.assertNotRegex(body, GUIDANCE)
         return body
@@ -236,6 +242,24 @@ class MergeTest(unittest.TestCase):
                     with expected:
                         self.assertEqual("사람 확인", self.execute(**options, old=self.left if old is None else old))
                 self.assertEqual(([], [], 1), (self.comments, self.deleted, len(self.left)))
+                # 같은 커밋을 다시 검증한 결과는 새 댓글로 알린다.
+                first = self.left[0]
+                with self.assertRaisesRegex(RuntimeError, "behind") if "merge_fails" in options else contextlib.nullcontext():
+                    self.execute(**options, old=[first], reviewed="2026-12-23T03:50:36Z")
+                self.assertEqual([first["body"].replace(REVIEWED_KST, "2026-12-23 12:50:36")], [body for _, body in self.comments])
+                self.assertEqual([(first["id"], 1)], self.deleted)
+                self.assertEqual(1, len(self.left))
+
+    def test_review_time_is_shown_in_korean_time_on_any_computer(self):
+        self.addCleanup(time.tzset)
+        for zone in ("UTC0", "KST-9", "PST8PDT,M3.2.0,M11.1.0"):
+            with mock.patch.dict(os.environ, {"TZ": zone}):
+                time.tzset()
+                for reviewed, shown in ((REVIEWED, REVIEWED_KST), ("2026-07-01T14:59:59Z", "2026-07-01 23:59:59"),
+                                        ("2026-12-31T15:00:00Z", "2027-01-01 00:00:00")):
+                    with self.subTest(zone, reviewed=reviewed):
+                        self.execute(files=("build.gradle",), reviewed=reviewed)
+                        self.assertTrue(self.comments[0][1].endswith(f" · AI 검증 {shown}"), self.comments[0][1])
 
     def test_rerun_deletes_notices_left_by_a_failed_deletion(self):
         self.execute(files=("build.gradle",))
