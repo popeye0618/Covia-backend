@@ -2,6 +2,8 @@ package com.covia.api.studysession.service;
 
 import com.covia.api.global.error.BizException;
 import com.covia.api.studysession.error.SessionErrorCode;
+import com.covia.api.studysession.repository.SessionSeatRepository.RecordedConnection;
+import com.covia.api.studysession.repository.SessionSeatRepository.SeatSnapshot;
 import com.covia.api.studysession.repository.StudySessionRepository;
 import com.covia.api.studysession.service.LiveRoomClient.Connection;
 import io.livekit.server.WebhookReceiver;
@@ -44,7 +46,7 @@ public class LiveEventService {
         var reservationId = connection.reservationId();
         long joinedAtMs = participant.getJoinedAtMs();
         switch (event.getEvent()) {
-            case "participant_joined" -> participantJoined(sessionId, connection, participant.getSid(), joinedAtMs, false);
+            case "participant_joined" -> participantJoined(sessionId, connection, participant.getSid(), joinedAtMs, null);
             case "participant_left", "participant_connection_aborted" -> {
                 switch (participant.getDisconnectReason()) {
                     case PARTICIPANT_REMOVED, ROOM_DELETED, ROOM_CLOSED ->
@@ -55,25 +57,33 @@ public class LiveEventService {
         }
     }
 
-    JoinResult participantJoined(long sessionId, Connection connection, String sid, long joinedAtMs, boolean fromList) {
+    JoinResult participantJoined(long sessionId, Connection connection, String sid, long joinedAtMs, SeatSnapshot heldBefore) {
         long userId = connection.userId();
         var reservationId = connection.reservationId();
         boolean rejected = false;
         try {
-            if (confirm(userId, sessionId, reservationId, joinedAtMs, fromList)) {
+            if (confirm(userId, sessionId, reservationId, joinedAtMs, heldBefore)) {
                 return JoinResult.CONFIRMED;
             }
         } catch (BizException e) {
             rejected = true;
         }
 
-        // 잠금이 풀린 뒤 다른 서버가 같은 접속을 확정했을 수 있다.
-        var current = seats.findRecordedConnection(userId, sessionId, reservationId).orElse(null);
+        // 잠금이 풀린 뒤 다른 서버가 같은 접속을 확정하거나 다시 맡아 뒀을 수 있다.
+        RecordedConnection current;
+        boolean sameHold = false;
+        if (heldBefore == null) {
+            current = seats.findRecordedConnection(userId, sessionId, reservationId).orElse(null);
+        } else {
+            var seat = seats.reread(heldBefore).orElse(null);
+            current = seat == null ? null : seat.recordedConnection();
+            sameHold = heldBefore.equals(seat);
+        }
         if (current != null) {
             if (!rejected && current.confirmedAt(joinedAtMs)) {
                 return JoinResult.CONFIRMED;
             }
-            if (!current.confirmed() && current.blocksUpdate(joinedAtMs, fromList)) {
+            if (!current.confirmed() && current.blocksUpdate(joinedAtMs, sameHold)) {
                 return JoinResult.IGNORED;
             }
         }
@@ -95,13 +105,13 @@ public class LiveEventService {
         }
     }
 
-    private boolean confirm(long userId, long sessionId, UUID reservationId, long joinedAtMs, boolean fromList) {
+    private boolean confirm(long userId, long sessionId, UUID reservationId, long joinedAtMs, SeatSnapshot heldBefore) {
         var studyId = sessions.findStudyId(sessionId);
         if (studyId.isEmpty()) {
             return false;
         }
-        return fromList
-                ? seats.confirmListedParticipant(userId, studyId.get(), sessionId, reservationId, joinedAtMs)
-                : seats.confirmReservation(userId, studyId.get(), sessionId, reservationId, joinedAtMs);
+        return heldBefore == null
+                ? seats.confirmReservation(userId, studyId.get(), sessionId, reservationId, joinedAtMs)
+                : seats.confirmReservation(userId, studyId.get(), sessionId, reservationId, joinedAtMs, heldBefore);
     }
 }

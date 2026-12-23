@@ -1,6 +1,7 @@
 package com.covia.api.studysession.repository;
 
 import lombok.RequiredArgsConstructor;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
@@ -15,6 +16,12 @@ import java.util.UUID;
 @Repository
 @RequiredArgsConstructor
 public class SessionSeatRepository {
+    private static final String SEAT_SNAPSHOT = """
+            select session_id, user_id, reservation_id, connection_joined_at_ms, expires_at from session_entry_seats
+            """;
+    private static final RowMapper<SeatSnapshot> SNAPSHOT_MAPPER = (row, index) -> new SeatSnapshot(
+            row.getLong("session_id"), row.getLong("user_id"), UUID.fromString(row.getString("reservation_id")),
+            row.getObject("connection_joined_at_ms", Long.class), row.getObject("expires_at", LocalDateTime.class));
     private static final String RELEASE_MEMBER = """
             update session_entry_seats
             set user_id=null, device_id=null, reservation_id=null, expires_at=null, connection_joined_at_ms=null
@@ -28,27 +35,32 @@ public class SessionSeatRepository {
         }
     }
 
-    public record ConfirmedSeat(long sessionId, long userId, UUID reservationId, Long joinedAtMs) {}
+    public record SeatSnapshot(long sessionId, long userId, UUID reservationId, Long joinedAtMs, LocalDateTime expiresAt) {
+        public boolean confirmed() {
+            return expiresAt == null;
+        }
+
+        public RecordedConnection recordedConnection() {
+            return new RecordedConnection(confirmed(), joinedAtMs);
+        }
+    }
 
     public record RecordedConnection(boolean confirmed, Long joinedAtMs) {
         public boolean confirmedAt(long time) {
             return confirmed && Objects.equals(joinedAtMs, time);
         }
 
-        public boolean blocksUpdate(long incomingMs, boolean fromList) {
-            // 보정이 1ms를 빼고 맡아 둔 접속은 목록에서 다시 확인해야 되살릴 수 있다.
-            long threshold = confirmed || fromList ? incomingMs : incomingMs - 1;
+        public boolean blocksUpdate(long incomingMs, boolean sameHold) {
+            // 보정이 1ms를 뺀 접속은 목록 조회 전부터 같은 상태로 맡아 둔 경우에만 되살린다.
+            long threshold = confirmed || sameHold ? incomingMs : incomingMs - 1;
             return joinedAtMs != null && joinedAtMs >= threshold;
         }
     }
 
-    public List<ConfirmedSeat> findConfirmed() {
-        return db.sql("""
-                select session_id, user_id, reservation_id, connection_joined_at_ms
-                from session_entry_seats where user_id is not null and expires_at is null
-                """).query((row, index) -> new ConfirmedSeat(
-                row.getLong("session_id"), row.getLong("user_id"), UUID.fromString(row.getString("reservation_id")),
-                row.getObject("connection_joined_at_ms", Long.class))).list();
+    public List<SeatSnapshot> findConfirmedAndHeld() {
+        return db.sql(SEAT_SNAPSHOT + """
+                where user_id is not null and (expires_at is null or connection_joined_at_ms is not null)
+                """).query(SNAPSHOT_MAPPER).list();
     }
 
     public List<Seat> lockSeats(long sessionId) {
@@ -116,7 +128,7 @@ public class SessionSeatRepository {
         return false;
     }
 
-    public boolean holdIfUnchanged(ConfirmedSeat seat) {
+    public boolean holdIfUnchanged(SeatSnapshot seat) {
         if (!lockSession(seat.sessionId())) {
             return false;
         }
@@ -151,25 +163,26 @@ public class SessionSeatRepository {
     }
 
     public Optional<RecordedConnection> findRecordedConnection(long sessionId, long userId, UUID reservationId) {
-        return findRecordedConnection(sessionId, userId, reservationId, false);
+        return findSeat(sessionId, userId, reservationId, false).map(SeatSnapshot::recordedConnection);
     }
 
-    private Optional<RecordedConnection> findRecordedConnection(long sessionId, long userId, UUID reservationId,
-                                                               boolean forUpdate) {
-        return db.sql("""
-                select expires_at is null as confirmed, connection_joined_at_ms as joined_at_ms
-                from session_entry_seats where session_id=? and user_id=? and reservation_id=?
-                """ + (forUpdate ? " for update" : "")).params(sessionId, userId, reservationId.toString())
-                .query(RecordedConnection.class).optional();
+    public Optional<SeatSnapshot> reread(SeatSnapshot before) {
+        return findSeat(before.sessionId(), before.userId(), before.reservationId(), false);
     }
 
-    public boolean confirm(long sessionId, long userId, UUID reservationId, long joinedAtMs, boolean fromList) {
-        var current = findRecordedConnection(sessionId, userId, reservationId, true).orElse(null);
+    private Optional<SeatSnapshot> findSeat(long sessionId, long userId, UUID reservationId, boolean forUpdate) {
+        return db.sql(SEAT_SNAPSHOT + " where session_id=? and user_id=? and reservation_id=?" + (forUpdate ? " for update" : ""))
+                .params(sessionId, userId, reservationId.toString()).query(SNAPSHOT_MAPPER).optional();
+    }
+
+    public boolean confirm(long sessionId, long userId, UUID reservationId, long joinedAtMs, SeatSnapshot heldBefore) {
+        var current = findSeat(sessionId, userId, reservationId, true).orElse(null);
         if (current == null) {
             return false;
         }
-        if (current.blocksUpdate(joinedAtMs, fromList)) {
-            return current.confirmedAt(joinedAtMs);
+        var recorded = current.recordedConnection();
+        if (recorded.blocksUpdate(joinedAtMs, current.equals(heldBefore))) {
+            return recorded.confirmedAt(joinedAtMs);
         }
         var joinedAtUtc = LocalDateTime.ofInstant(Instant.ofEpochMilli(joinedAtMs), ZoneOffset.UTC);
         return db.sql("""
