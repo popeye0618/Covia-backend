@@ -39,7 +39,10 @@ def file_list(files):
     lines = []
     for name in files[:50]:
         label = escape(" ".join(name.splitlines()), quote=False).replace("@", "@\u200b")
-        lines.append(f"- `{label}`")
+        ticks = "`" + max(re.findall(r"`+", label), key=len, default="")
+        if "`" in label:
+            label = f" {label} "
+        lines.append(f"- {ticks}{label}{ticks}")
     if len(files) > len(lines):
         lines.append(f"- 그 외 {len(files) - len(lines)}개")
     return "\n".join(lines)
@@ -50,16 +53,19 @@ def notice(api, pull, text):
     found = gh("api", "--paginate", comments, "--jq", ".[] | {id, body, login: .user.login}")
     body = f"{MARKER}\n{text}\n\n기준 커밋 `{pull['head']['sha'][:7]}`"
     previous = []
+    already_posted = False
     for line in found.splitlines():
         comment = json.loads(line)
         if comment["login"] != "github-actions[bot]" or not comment["body"].startswith(MARKER):
             continue
         if comment["body"] == body:
-            return
-        previous.append(comment["id"])
+            already_posted = True
+        else:
+            previous.append(comment["id"])
 
     # 기존 댓글을 수정하면 알림이 가지 않는다.
-    gh("api", comments, "--input", "-", "--silent", input=json.dumps({"body": body}))
+    if not already_posted:
+        gh("api", comments, "--input", "-", "--silent", input=json.dumps({"body": body}))
     for comment_id in previous:
         try:
             gh("api", "-X", "DELETE", f"{api}/issues/comments/{comment_id}", "--silent")
