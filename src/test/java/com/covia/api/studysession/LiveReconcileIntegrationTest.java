@@ -21,6 +21,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
@@ -41,20 +42,23 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
@@ -81,8 +85,6 @@ import static org.mockito.Mockito.when;
 // 예약 실행이 끼어들면 비교하는 순서를 정할 수 없으므로 멈추고 직접 실행한다.
 @MockitoBean(types = TaskScheduler.class)
 class LiveReconcileIntegrationTest {
-    private static final AtomicLong CLOCK = new AtomicLong(1_797_987_854_195L);
-
     @Autowired JdbcTemplate db;
     @Autowired TransactionTemplate transactions;
     @Autowired StudyService studies;
@@ -150,8 +152,9 @@ class LiveReconcileIntegrationTest {
 
     @Test
     void onlyConnectionsThatCannotBeConfirmedAreRemoved() throws Exception {
+        // 만료된 뒤에 접속한 회원과, 그 자리를 가져간 회원이다.
         connectWithoutEvent(member);
-        fixture.expireAfterSeconds(session, member, -1);
+        fixture.expireAfterSeconds(session, member, -60);
         var tookTheSeat = connect(leader);
         var oldDevice = connect(fixture.addMember(study));
         var newDevice = switchDevice(oldDevice);
@@ -163,7 +166,7 @@ class LiveReconcileIntegrationTest {
         db.update("insert into session_entry_bans(session_id, user_id) values (?,?)", session, banned.connection().userId());
         var missed = connectWithoutEvent(fixture.addMember(study));
         var expired = connectWithoutEvent(fixture.addMember(study));
-        fixture.expireAfterSeconds(session, expired.connection().userId(), -1);
+        fixture.expireAfterSeconds(session, expired.connection().userId(), -60);
 
         reconciler.reconcile();
 
@@ -171,6 +174,37 @@ class LiveReconcileIntegrationTest {
         assertConfirmed(tookTheSeat);
         assertConfirmed(newDevice);
         assertConfirmed(missed);
+    }
+
+    /** 처리한 시각이 아니라 접속한 시각으로 판단한다. 알림이 늦게 오든 비교가 찾아내든 결과가 같다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void connectionMadeNoLaterThanTheExpiryIsConfirmedEvenWhenProcessedAfterIt(boolean lateEvent) throws Exception {
+        var inTime = connectAMinuteAgo(leader);
+        var tooLate = connectAMinuteAgo(member);
+        fixture.expireAt(session, leader, inTime.joinedAtMs());
+        fixture.expireAt(session, member, tooLate.joinedAtMs() - 1);
+        var expired = seatOf(tooLate);
+
+        process(lateEvent, inTime, tooLate);
+
+        assertConfirmed(inTime);
+        assertThat(seatOf(tooLate)).isEqualTo(expired);
+        assertThat(participants(session)).containsExactly(inTime);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void connectionMadeBeforeTheExpiryIsRemovedIfAnotherMemberTookTheSeat(boolean lateEvent) throws Exception {
+        var inTime = connectAMinuteAgo(member);
+        fixture.expireAt(session, member, inTime.joinedAtMs());
+        var tookTheSeat = connect(leader);
+        var seats = seats(session);
+
+        process(lateEvent, inTime);
+
+        assertThat(seats(session)).isEqualTo(seats);
+        assertThat(participants(session)).containsExactly(tookTheSeat);
     }
 
     @Test
@@ -386,6 +420,21 @@ class LiveReconcileIntegrationTest {
         assertConfirmed(first.get());
     }
 
+    /** 방 목록에 없다고 참가자가 없는 것은 아니다. 참가자를 조회해야 다시 접속한 회원을 찾는다. */
+    @Test
+    void memberWhoReconnectedToARoomMissingFromTheListIsConfirmedAtTheNewTime() throws Exception {
+        var older = connect(member);
+        var newer = reconnected(older);
+        leaveLiveKit(older);
+        enterLiveKit(newer);
+        when(rooms.listSessionIds()).thenReturn(List.of());
+
+        reconciler.reconcile();
+
+        assertConfirmed(newer);
+        assertThat(participants(session)).containsExactly(newer);
+    }
+
     @Test
     void sameConnectionFoundAgainAfterAWronglyEmptyListIsConfirmedAgain() throws Exception {
         var connection = connect(member);
@@ -398,6 +447,29 @@ class LiveReconcileIntegrationTest {
 
         assertConfirmed(connection);
         assertThat(participants(session)).containsExactly(connection);
+    }
+
+    /** 두 접속은 예약이 같고 접속 시각만 다르다. */
+    @ParameterizedTest
+    @CsvSource({"participant_left,PARTICIPANT_REMOVED", "participant_left,CONNECTION_TIMEOUT", "participant_joined,"})
+    void lateEventOfAnOlderConnectionDoesNotChangeTheSeatHeldForTheNewerOne(String event, String reason) throws Exception {
+        var older = connect(member);
+        var newer = reconnected(older);
+        leaveLiveKit(older);
+        enterLiveKit(newer);
+        joined(newer);
+        when(rooms.listParticipants(session)).thenReturn(List.of());
+        reconciler.reconcile();
+        assertHeld(newer, session);
+        var held = seats(session);
+
+        send(event, older, session, reason);
+        assertThat(seats(session)).isEqualTo(held);
+
+        when(rooms.listParticipants(session)).thenAnswer(call -> participants(session));
+        reconciler.reconcile();
+        assertConfirmed(newer);
+        assertThat(participants(session)).containsExactly(newer);
     }
 
     /** LiveKit은 종료 알림을 보낸 직후에도 나간 참가자를 잠깐 목록에 남긴다. */
@@ -482,31 +554,63 @@ class LiveReconcileIntegrationTest {
         assertThat(warnings).singleElement().asString().contains("ConnectException", "Connection refused");
     }
 
-    /** 처리 순서와 관계없이 실패한 회차의 앞뒤에 다른 회차가 있게 한다. */
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void failureOfOneSessionChangesNothingThereAndDoesNotStopTheOthers(boolean lookup) throws Exception {
-        long failing = startOtherSession();
-        long last = startOtherSession();
-        var error = new UncheckedIOException("LiveKit 요청 실패", new ConnectException("Connection refused"));
-        connect(member, failing);
-        if (lookup) {
-            doThrow(error).when(rooms).listParticipants(failing);
-        } else {
-            sessions.end(leader, studyOf(failing), failing);
-            doThrow(error).when(rooms).deleteRoom(failing);
+    /** 처리 순서를 정하지 않으므로, 세 회차 가운데 실제로 두 번째로 조회한 회차가 실패하게 한다. */
+    @Test
+    void failureToListTheParticipantsOfOneSessionChangesNothingThereAndDoesNotStopTheOthers() throws Exception {
+        var targets = List.of(session, startOtherSession(), startOtherSession());
+        var missed = new HashMap<Long, Participant>();
+        for (long target : targets) {
+            connect(leader, target);
+            missed.put(target, connectWithoutEvent(member, target));
         }
-        var seats = seats(failing);
-        var first = connectWithoutEvent(member, session);
-        var second = connectWithoutEvent(member, last);
+        var before = new HashMap<Long, List<Map<String, Object>>>();
+        targets.forEach(target -> before.put(target, seats(target)));
+        var requested = new ArrayList<Long>();
+        when(rooms.listParticipants(anyLong())).thenAnswer(call -> {
+            failOnTheSecond(call.getArgument(0), targets, requested);
+            return participants(call.getArgument(0));
+        });
 
         var warnings = logsWhileReconciling(Level.WARN);
 
-        assertThat(seats(failing)).isEqualTo(seats);
-        assertConfirmed(first, session);
-        assertConfirmed(second, last);
-        assertThat(warnings).filteredOn(mentions(failing)).singleElement().asString()
+        assertThat(requested).containsExactlyInAnyOrderElementsOf(targets);
+        long failed = requested.get(1);
+        assertThat(seats(failed)).isEqualTo(before.get(failed));
+        assertConfirmed(missed.get(requested.getFirst()), requested.getFirst());
+        assertConfirmed(missed.get(requested.getLast()), requested.getLast());
+        assertThat(warnings).filteredOn(mentions(failed)).singleElement().asString()
                 .contains("ConnectException", "Connection refused");
+    }
+
+    @Test
+    void failureToDeleteOneRoomDoesNotStopTheOthers() throws Exception {
+        var targets = List.of(session, startOtherSession(), startOtherSession());
+        for (long target : targets) {
+            connect(member, target);
+            sessions.end(leader, studyOf(target), target);
+        }
+        var requested = new ArrayList<Long>();
+        doAnswer(call -> {
+            failOnTheSecond(call.getArgument(0), targets, requested);
+            return liveKit.remove(call.<Long>getArgument(0));
+        }).when(rooms).deleteRoom(anyLong());
+
+        var warnings = logsWhileReconciling(Level.WARN);
+
+        assertThat(requested).containsExactlyInAnyOrderElementsOf(targets);
+        assertThat(liveKit).containsOnlyKeys(requested.get(1));
+        assertThat(warnings).filteredOn(mentions(requested.get(1))).singleElement().asString()
+                .contains("ConnectException", "Connection refused");
+    }
+
+    /** 다른 테스트가 남긴 회차의 요청은 세지 않는다. */
+    private static void failOnTheSecond(long sessionId, List<Long> targets, List<Long> requested) {
+        if (targets.contains(sessionId)) {
+            requested.add(sessionId);
+            if (requested.size() == 2) {
+                throw new UncheckedIOException("LiveKit 요청 실패", new ConnectException("Connection refused"));
+            }
+        }
     }
 
     @Test
@@ -543,13 +647,7 @@ class LiveReconcileIntegrationTest {
                 db.queryForObject("select id from users where id=? for update", Long.class, member);
                 var reconciling = worker.submit(() -> logsWhileReconciling(Level.WARN));
                 // 이 회원의 확정이 잠금을 기다리기 시작하면 그 조회만 취소해 DB 오류를 낸다.
-                var waiting = await().pollInSameThread().pollInterval(Duration.ofMillis(20)).atMost(Duration.ofSeconds(10))
-                        .failFast("회원의 잠금을 기다리지 않고 끝났다", reconciling::isDone)
-                        .until(() -> db.queryForList("""
-                                select t.processlist_id from performance_schema.data_lock_waits w
-                                join performance_schema.threads t on t.thread_id=w.requesting_thread_id
-                                where w.blocking_thread_id=ps_current_thread_id()
-                                """, Long.class), found -> !found.isEmpty());
+                var waiting = awaitLockWait(reconciling);
                 db.execute("kill query " + waiting.getFirst());
                 assertThat(reconciling).succeedsWithin(Duration.ofSeconds(10));
                 return reconciling.resultNow();
@@ -561,6 +659,31 @@ class LiveReconcileIntegrationTest {
         assertConfirmed(before);
         assertConfirmed(after);
         assertThat(warnings).anyMatch(mentions(session, member));
+    }
+
+    /** 자리를 먼저 잠그면 입장이나 회차 종료와 교착될 수 있다. 기다리는 동안 바뀐 자리는 덮어쓰지 않는다. */
+    @Test
+    void holdingWaitsForTheSessionBeforeTheSeatAndKeepsTheConnectionConfirmedMeanwhile() throws Exception {
+        var older = connect(member);
+        leaveLiveKit(older);
+        var newer = reconnected(older);
+
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var reconciling = transactions.execute(status -> {
+                db.queryForObject("select id from study_sessions where id=? for update", Long.class, session);
+                var pending = worker.submit(reconciler::reconcile);
+                awaitLockWait(pending);
+                assertThatCode(() -> db.queryForList(
+                        "select seat_no from session_entry_seats where session_id=? for update nowait", session))
+                        .doesNotThrowAnyException();
+                assertThat(liveEntry.confirmReservation(member, study, session,
+                        newer.connection().reservationId(), newer.joinedAtMs())).isTrue();
+                return pending;
+            });
+            assertThat(reconciling).succeedsWithin(Duration.ofSeconds(10));
+        }
+
+        assertConfirmed(newer);
     }
 
     @Test
@@ -649,7 +772,7 @@ class LiveReconcileIntegrationTest {
     }
 
     private static Participant connection(long userId, UUID reservationId) {
-        return new Participant(new Connection(userId, reservationId), "PA_" + UUID.randomUUID(), CLOCK.incrementAndGet(), true);
+        return new Participant(new Connection(userId, reservationId), "PA_" + UUID.randomUUID(), LiveFixture.nextJoinedAtMs(), true);
     }
 
     /** 같은 예약으로 다시 접속하면 sid가 달라지고 접속 시각이 커진다. */
@@ -708,6 +831,24 @@ class LiveReconcileIntegrationTest {
         return connectWithoutEvent(userId, session);
     }
 
+    /** 참가 알림 없이 1분 전에 접속했다. 만료 시각을 접속 시각 앞뒤로 옮겨도 이미 지난 시각이 되게 한다. */
+    private Participant connectAMinuteAgo(long userId) {
+        var now = reserve(userId);
+        var participant = new Participant(now.connection(), now.sid(), now.joinedAtMs() - 60_000, true);
+        enterLiveKit(participant);
+        return participant;
+    }
+
+    private void process(boolean lateEvent, Participant... participants) throws Exception {
+        if (!lateEvent) {
+            reconciler.reconcile();
+            return;
+        }
+        for (var participant : participants) {
+            joined(participant);
+        }
+    }
+
     /** 지금은 없는 예약의 토큰으로 접속했다. */
     private Participant connectWithoutSeat(long userId) {
         var participant = connection(userId, UUID.randomUUID());
@@ -752,6 +893,17 @@ class LiveReconcileIntegrationTest {
                 participant.sid(), participant.joinedAtMs(), reason);
         events.handle(LiveWebhook.sign(body, LiveWebhookApiIntegrationTest.KEY, LiveWebhookApiIntegrationTest.SECRET,
                 Instant.now().plusSeconds(300)), body);
+    }
+
+    /** 이 트랜잭션의 잠금을 기다리기 시작하면, 기다리는 DB 연결의 ID를 돌려준다. */
+    private List<Long> awaitLockWait(Future<?> waiting) {
+        return await().pollInSameThread().pollInterval(Duration.ofMillis(20)).atMost(Duration.ofSeconds(10))
+                .failFast("잠금을 기다리지 않고 끝났다", waiting::isDone)
+                .until(() -> db.queryForList("""
+                        select t.processlist_id from performance_schema.data_lock_waits w
+                        join performance_schema.threads t on t.thread_id=w.requesting_thread_id
+                        where w.blocking_thread_id=ps_current_thread_id()
+                        """, Long.class), found -> !found.isEmpty());
     }
 
     private void requested(String request) throws SQLException {

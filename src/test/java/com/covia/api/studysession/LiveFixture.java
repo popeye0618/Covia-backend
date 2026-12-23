@@ -14,10 +14,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** 화상 통합 테스트가 쓰는 계정·스터디·회차를 만들고 지운다. 스터디는 모두 {@link #leader}가 만든다. */
 final class LiveFixture {
     static final String PASSWORD = "fixture";
+    private static final AtomicLong LAST_JOINED_AT_MS = new AtomicLong();
 
     private final JdbcTemplate db;
     private final StudyService studies;
@@ -34,6 +36,11 @@ final class LiveFixture {
         liveEntry = beans.getBean(SessionLiveEntryService.class);
         registration = beans.getBean(UserRegistration.class);
         leader = register();
+    }
+
+    /** 지금 접속한 시각. 예약의 만료 시각과 비교되므로 실제 시각이며, 이어서 접속하면 항상 더 크다. */
+    static long nextJoinedAtMs() {
+        return LAST_JOINED_AT_MS.updateAndGet(last -> Math.max(last + 10, System.currentTimeMillis()));
     }
 
     void clean() {
@@ -87,5 +94,12 @@ final class LiveFixture {
                 update session_entry_seats set expires_at=utc_timestamp(6) + interval ? second
                 where session_id=? and user_id=?
                 """, seconds, session, user);
+    }
+
+    void expireAt(long session, long user, long epochMs) {
+        db.update("""
+                update session_entry_seats set expires_at=timestamp('1970-01-01') + interval ? microsecond
+                where session_id=? and user_id=?
+                """, epochMs * 1000, session, user);
     }
 }

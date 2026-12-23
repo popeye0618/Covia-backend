@@ -42,7 +42,6 @@ import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,12 +100,9 @@ class LiveWebhookApiIntegrationTest {
     /** 발급된 참가 토큰으로 맺은 연결. 다시 접속하면 sid가 달라지고 접속 시각이 커진다. */
     private record Connection(long userId, UUID reservationId, String token, String room, String identity,
                               String sid, long joinedAtMs) {
-        private static final AtomicLong CLOCK = new AtomicLong(1_797_987_854_195L);
-
         Connection(long userId, UUID reservationId, String token, String room, String identity) {
-            // 같은 초에 다시 접속해도 구분되도록 1ms씩만 늘린다.
             this(userId, reservationId, token, room, identity,
-                    "PA_" + UUID.randomUUID(), CLOCK.incrementAndGet());
+                    "PA_" + UUID.randomUUID(), LiveFixture.nextJoinedAtMs());
         }
 
         Connection reconnected() {
@@ -177,7 +173,8 @@ class LiveWebhookApiIntegrationTest {
         accepts(left);
         assertThat(seatOf(member)).isEqualTo(held);
 
-        fixture.expireAfterSeconds(session, member, -1);
+        // 만료된 뒤에 다시 접속한다.
+        fixture.expireAfterSeconds(session, member, -60);
         var expired = seatOf(member);
         var late = lost.reconnected();
         accepts(event("participant_joined", late, null));
