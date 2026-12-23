@@ -22,7 +22,7 @@ public final class LiveWebhook {
 
     /** LiveKit 1.14.1이 보낸 본문과 같은 모양이다. 값이 없는 metadata와 reason은 실제처럼 필드를 생략한다. */
     public static String participantEvent(String event, String room, String identity, String participantSid,
-                                          String metadata, String reason) {
+                                          long joinedAtMs, String metadata, String reason) {
         var participant = new LinkedHashMap<String, Object>();
         participant.put("sid", participantSid);
         participant.put("identity", identity);
@@ -31,7 +31,8 @@ public final class LiveWebhook {
         if (metadata != null) {
             participant.put("metadata", metadata);
         }
-        participant.put("joinedAt", "1797987854");
+        participant.put("joinedAt", String.valueOf(joinedAtMs / 1000));
+        participant.put("joinedAtMs", String.valueOf(joinedAtMs));
         participant.put("permission", Map.of("canSubscribe", true, "canPublish", true));
         if (reason != null) {
             participant.put("disconnectReason", reason);
