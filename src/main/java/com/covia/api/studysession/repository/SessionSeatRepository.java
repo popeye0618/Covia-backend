@@ -129,10 +129,20 @@ public class SessionSeatRepository {
         if (!lockSession(sessionId)) {
             return false;
         }
+        // 보정으로 맡아 둔 자리에는 1ms 전 접속과 같은 값이 남을 수 있다.
         return db.sql(RELEASE_MEMBER + """
                   and reservation_id=?
-                  and (connection_joined_at_ms is null or connection_joined_at_ms <= ?)
-                """).params(sessionId, userId, reservationId.toString(), joinedAtMs).update() == 1;
+                  and (connection_joined_at_ms is null or connection_joined_at_ms < ?
+                       or (expires_at is null and connection_joined_at_ms = ?))
+                """).params(sessionId, userId, reservationId.toString(), joinedAtMs, joinedAtMs).update() == 1;
+    }
+
+    public boolean isHeldForConnection(long sessionId, long userId, UUID reservationId, long joinedAtMs) {
+        return db.sql("""
+                select 1 from session_entry_seats
+                where session_id=? and user_id=? and reservation_id=? and expires_at is not null
+                  and connection_joined_at_ms=?
+                """).params(sessionId, userId, reservationId.toString(), joinedAtMs).query(Integer.class).optional().isPresent();
     }
 
     public boolean confirm(long sessionId, long userId, UUID reservationId, long joinedAtMs) {

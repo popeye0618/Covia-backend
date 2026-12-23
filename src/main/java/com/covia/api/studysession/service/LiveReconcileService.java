@@ -4,6 +4,7 @@ import com.covia.api.studysession.enums.SessionStatus;
 import com.covia.api.studysession.repository.SessionSeatRepository;
 import com.covia.api.studysession.repository.SessionSeatRepository.ConfirmedSeat;
 import com.covia.api.studysession.repository.StudySessionRepository;
+import com.covia.api.studysession.service.LiveEventService.JoinResult;
 import com.covia.api.studysession.service.LiveRoomClient.Connection;
 import com.covia.api.studysession.service.LiveRoomClient.Participant;
 import lombok.RequiredArgsConstructor;
@@ -80,9 +81,10 @@ public class LiveReconcileService {
     private void reconcileParticipant(long sessionId, Participant participant) {
         var connection = participant.connection();
         try {
-            if (events.participantJoined(sessionId, connection, participant.sid(), participant.joinedAtMs())) {
+            var result = events.participantJoined(sessionId, connection, participant.sid(), participant.joinedAtMs(), true);
+            if (result == JoinResult.CONFIRMED) {
                 log.info("화상 자리 확정: sessionId={}, userId={}", sessionId, connection.userId());
-            } else {
+            } else if (result == JoinResult.DISCONNECT_REQUESTED) {
                 log.info("화상 참가자 내보내기 처리: sessionId={}, userId={}", sessionId, connection.userId());
             }
         } catch (RuntimeException failure) {

@@ -13,6 +13,8 @@ import java.util.UUID;
 
 @Service
 public class LiveEventService {
+    enum JoinResult { CONFIRMED, ALREADY_LEFT, DISCONNECT_REQUESTED }
+
     private final SessionLiveEntryService seats;
     private final StudySessionRepository sessions;
     private final LiveRoomClient rooms;
@@ -42,7 +44,7 @@ public class LiveEventService {
         var reservationId = connection.reservationId();
         long joinedAtMs = participant.getJoinedAtMs();
         switch (event.getEvent()) {
-            case "participant_joined" -> participantJoined(sessionId, connection, participant.getSid(), joinedAtMs);
+            case "participant_joined" -> participantJoined(sessionId, connection, participant.getSid(), joinedAtMs, false);
             case "participant_left", "participant_connection_aborted" -> {
                 switch (participant.getDisconnectReason()) {
                     case PARTICIPANT_REMOVED, ROOM_DELETED, ROOM_CLOSED ->
@@ -53,12 +55,16 @@ public class LiveEventService {
         }
     }
 
-    boolean participantJoined(long sessionId, Connection connection, String sid, long joinedAtMs) {
+    JoinResult participantJoined(long sessionId, Connection connection, String sid, long joinedAtMs, boolean fromList) {
         if (confirm(connection.userId(), sessionId, connection.reservationId(), joinedAtMs)) {
-            return true;
+            return JoinResult.CONFIRMED;
+        }
+        // 종료 알림 뒤에도 목록에 잠시 남는다. 내보내면 같은 예약으로 다시 접속한 회원이 끊길 수 있다.
+        if (fromList && seats.isHeldForConnection(connection.userId(), sessionId, connection.reservationId(), joinedAtMs)) {
+            return JoinResult.ALREADY_LEFT;
         }
         rooms.disconnect(sessionId, connection, sid);
-        return false;
+        return JoinResult.DISCONNECT_REQUESTED;
     }
 
     private WebhookEvent verify(String authorization, String body) {
