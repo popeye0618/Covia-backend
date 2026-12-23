@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+from urllib.parse import quote
 
 MARKER = "<!-- covia-merge -->"
 # 여기에 맞는 파일만 자동 머지한다. 새로운 위치의 파일은 기본으로 사람이 확인한다.
@@ -87,6 +88,17 @@ def main(repo, sha):
         notice(api, pull, "검증은 통과했지만 자동 머지하지 못했습니다. 브랜치가 최신 main보다 뒤처졌거나 충돌이 "
                           "있으면 갱신해 푸시하고 AI 검증을 다시 실행하세요. 아니면 PR 머지 워크플로의 로그를 확인하세요.")
         raise
+
+    branch = pull["head"]["ref"]
+    if branch != "main":
+        ref = f"heads/{quote(branch)}"
+        try:
+            if gh("api", f"{api}/git/ref/{ref}", "--jq", ".object.sha") == sha:
+                gh("api", "-X", "DELETE", f"{api}/git/refs/{ref}")
+            else:
+                print(f"머지한 커밋과 일치하지 않아 브랜치를 남겼습니다. {branch!r}")
+        except (RuntimeError, OSError):
+            print(f"브랜치 조회 또는 삭제에 실패했습니다. {branch!r}")
     return "머지 완료"
 
 
