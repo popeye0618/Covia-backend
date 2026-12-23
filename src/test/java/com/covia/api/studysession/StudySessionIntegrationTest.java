@@ -56,7 +56,8 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -426,7 +427,9 @@ class StudySessionIntegrationTest {
         fails(() -> reserve(waiting, session, UUID.randomUUID()), SessionErrorCode.ROOM_FULL);
         db.update("update session_entry_seats set expires_at=utc_timestamp(6) where session_id=? and user_id=?",
                 session, member);
-        long joinedAfterExpiry = Instant.now().plusSeconds(1).toEpochMilli();
+        // 이 서버와 DB의 시계가 달라도 만료된 뒤가 되도록 저장된 만료 시각을 기준으로 한다.
+        long joinedAfterExpiry = db.queryForObject("select expires_at from session_entry_seats where session_id=? and user_id=?",
+                LocalDateTime.class, session, member).toInstant(ZoneOffset.UTC).toEpochMilli() + 1;
         assertThat(liveEntry.confirmReservation(member, study, session, pending.reservationId(), joinedAfterExpiry)).isFalse();
         var acquired = reserve(waiting, session, UUID.randomUUID());
         assertThat(liveEntry.releaseReservation(member, session, pending.reservationId(), JOINED_AT_MS)).isFalse();
