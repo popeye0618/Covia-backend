@@ -231,8 +231,9 @@ class MergeTest(unittest.TestCase):
         for options in ({"files": ("build.gradle",)}, {"description": review.HUMAN}, {"count": 3001}, {"merge_fails": True}):
             with self.subTest(options):
                 for old in ([], None):
-                    with contextlib.suppress(RuntimeError):
-                        self.execute(**options, old=self.left if old is None else old)
+                    expected = self.assertRaisesRegex(RuntimeError, "behind") if "merge_fails" in options else contextlib.nullcontext()
+                    with expected:
+                        self.assertEqual("사람 확인", self.execute(**options, old=self.left if old is None else old))
                 self.assertEqual(([], [], 1), (self.comments, self.deleted, len(self.left)))
 
     def test_rerun_deletes_notices_left_by_a_failed_deletion(self):
@@ -242,6 +243,9 @@ class MergeTest(unittest.TestCase):
             self.execute(files=("build.gradle",), old=old)
             self.assertEqual([], self.comments)
             self.assertEqual([same, other], self.left)
+
+    def test_file_name_is_shown_as_it_is(self):
+        self.assertEqual("- `docs/Q&A <1>.md`", merge.file_list(["docs/Q&A <1>.md"]))
 
     def test_file_name_cannot_leave_its_code_span(self):
         for name in ("a`[글](https://x.test)`b.xml", "`a.xml", "a``b`c.xml"):

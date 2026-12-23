@@ -154,10 +154,10 @@ def verify(record):
         if args[:3] == ("gh", "repo", "view"):
             return "https://example.test/o/r"
         if args[:3] == ("gh", "pr", "view"):
-            return json.dumps({**PR, "title": "t", "body": describe(), "headRefOid": "abc",
+            return json.dumps({**PR, "title": "t", "body": source(describe()), "headRefOid": "abc",
                                "url": "https://example.test/o/r/pull/7"})
         if "markdown" in args:
-            return json.loads(kwargs["input"])["text"]
+            return rendered(kwargs["input"])
         if "--input" in args:
             record("comment", json.loads(kwargs["input"])["body"])
         for arg in args:
@@ -169,8 +169,17 @@ def verify(record):
         return review.main("7")
 
 
+def source(html):
+    """가짜 마크다운 원문. 변환하기 전에는 태그가 없어서, 변환 결과 대신 원문을 읽은 구현은 항목을 찾지 못한다."""
+    return html and html.replace("<", "‹")
+
+
+def rendered(request):
+    return json.loads(request)["text"].replace("‹", "<")
+
+
 def describe(changes=None):
-    """PR 본문. GitHub이 변환한 HTML로 쓰고 가짜 GitHub은 그대로 돌려준다. 값이 None인 항목은 제목째 뺀다."""
+    """GitHub이 변환한 PR 본문. 값이 None인 항목은 제목째 뺀다."""
     sections = {**{name: f"<p>{text}</p>" for name, text in SECTIONS.items()}, **(changes or {})}
     return "\n".join(f"<h2>{name}</h2>\n{text}" for name, text in sections.items() if text is not None)
 
@@ -810,7 +819,7 @@ class RecordingTest(unittest.TestCase):
     def execute(self, results, heads=("abc", "abc"), bodies=None, comment_fails=False, later=None, repository=None,
                 previous=None, render_fails=False):
         """repository: Git 명령을 실제로 실행할 폴더. 없으면 바뀐 파일이 없는 것처럼 답한다. previous: 이미 있는 검증 댓글."""
-        self.events, heads, bodies = [], list(heads), list(bodies or [describe()] * 2)
+        self.events, heads, bodies = [], list(heads), [source(body) for body in bodies or [describe()] * 2]
         self.inspect, real = mock.Mock(return_value=results), review.run
 
         def run(*args, **kwargs):
@@ -829,7 +838,7 @@ class RecordingTest(unittest.TestCase):
                 if render_fails:
                     raise review.Stop("변환 실패")
                 self.assertEqual("gh api", " ".join(args[:2]))
-                return json.loads(kwargs["input"])["text"]
+                return rendered(kwargs["input"])
             elif "--input" in args:
                 if comment_fails:
                     raise review.Stop("댓글 실패")
@@ -922,6 +931,10 @@ class RecordingTest(unittest.TestCase):
                 self.assert_refused(body, *SECTIONS)
         self.assert_refused(describe({"개발 AI가 정한 것": None, "확인한 것": ""}), "개발 AI가 정한 것", "확인한 것")
         self.assert_refused(describe().replace("<h2>변경 사항</h2>", "<h3>변경 사항</h3>"), "변경 사항")
+        # 인용문과 목록 안의 제목은 PR의 항목이 아니다.
+        for inside in ("<blockquote>\n{}\n</blockquote>", "<ul>\n<li>\n{}</li>\n</ul>", "<ol>\n<li>\n{}</li>\n</ol>"):
+            with self.subTest(inside):
+                self.assert_refused(inside.format(describe()), *SECTIONS)
         # 코드 블록 안의 제목은 글자다.
         self.assert_refused(describe({"되돌리는 방법": '<pre class="notranslate">## <span>확인한 것</span>\n통과</pre>', "확인한 것": None}),
                             "확인한 것")
@@ -938,7 +951,9 @@ class RecordingTest(unittest.TestCase):
         written = [describe({"확인한 것": text}) for text in (
             '<ul>\n<li>\n<div class="highlight"><pre class="notranslate">./gradlew <span>test</span></pre></div>\n</li>\n</ul>',
             "<details>\n<summary>로그</summary>\n<p>통과</p>\n</details>", "<h3>테스트</h3>\n<table><tr><td>64</td></tr></table>",
-            '<p><code class="notranslate">&lt;details&gt;</code></p>', '<p><a href="x"><img src="x" alt=""></a></p>')]
+            '<p><code class="notranslate">&lt;details&gt;</code></p>', '<p><a href="x"><img src="x" alt=""></a></p>',
+            "<blockquote>\n<h2>검증 결과: 수정 필요</h2>\n</blockquote>\n<p>확인하지 못함</p>",
+            "<ul>\n<li>\n<h1>제목</h1>\n</li>\n</ul>\n<p>글</p>", "<blockquote>\n<h2>결과</h2>\n<p>통과</p>\n</blockquote>")]
         for body in (describe(), linked, reordered, after, *written,
                      describe().replace("개발 AI가 정한 것", "개발 <code>AI</code>가 정한 것")):
             with self.subTest(body):
