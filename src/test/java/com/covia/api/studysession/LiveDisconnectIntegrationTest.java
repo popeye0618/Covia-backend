@@ -6,10 +6,8 @@ import com.covia.api.auth.service.WithdrawalService;
 import com.covia.api.global.error.CommonErrorCode;
 import com.covia.api.global.error.ErrorCode;
 import com.covia.api.study.api.StudyLiveAccess;
-import com.covia.api.study.dto.StudyCreateIn;
 import com.covia.api.study.error.StudyErrorCode;
 import com.covia.api.study.service.StudyService;
-import com.covia.api.studysession.dto.SessionCreateIn;
 import com.covia.api.studysession.dto.SessionSeatDecision;
 import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.repository.LiveDisconnectTasks;
@@ -17,7 +15,6 @@ import com.covia.api.studysession.service.LiveDisconnectService;
 import com.covia.api.studysession.service.LiveRoomClient;
 import com.covia.api.studysession.service.SessionLiveEntryService;
 import com.covia.api.studysession.service.SessionService;
-import com.covia.api.user.api.UserRegistration;
 import com.covia.api.user.api.login.dto.LoginAccount;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -79,7 +76,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest(properties = {"app.study-session.start-enabled=true", "app.study.lifecycle-enabled=true"})
 @MockitoBean(types = TaskScheduler.class)
 class LiveDisconnectIntegrationTest {
-    private static final String PASSWORD = "fixture";
     private static final long JOINED_AT_MS = 1_797_987_854_195L;
     /** 작업 목록에서 회원이 없는 방 삭제 작업. */
     private static final String ROOM = "room";
@@ -93,44 +89,38 @@ class LiveDisconnectIntegrationTest {
     @Autowired LiveDisconnectService disconnects;
     @Autowired LiveDisconnectTasks tasks;
     @Autowired WithdrawalService withdrawal;
-    @Autowired UserRegistration registration;
     @Autowired WebApplicationContext web;
     @MockitoBean LiveRoomClient rooms;
     private MockMvc mvc;
+    private LiveFixture fixture;
     private long leader;
     private long member;
     private long study;
     private long session;
-    private final List<Long> accounts = new ArrayList<>();
 
     @BeforeEach
-    void fixture() {
+    void prepare() {
         mvc = MockMvcBuilders.webAppContextSetup(web).apply(springSecurity()).build();
-        leader = register();
-        study = createStudy();
-        member = register();
-        addToStudy(study, member);
-        session = startSession(study);
+        fixture = new LiveFixture(web);
+        leader = fixture.leader;
+        study = fixture.createStudy();
+        member = fixture.addMember(study);
+        session = fixture.startSession(study);
         when(rooms.isConfigured()).thenReturn(true);
     }
 
     @AfterEach
     void clean() {
-        db.update("delete from studies where created_by_user_id=?", leader);
-        for (long id : accounts) {
-            db.update("delete from withdrawal_session_cleanup where user_id=?", id);
-            db.update("delete from auth_identities where user_id=?", id);
-            db.update("delete from users where id=?", id);
-        }
+        fixture.clean();
     }
 
     @Test
     void leavingTheStudyFreesOnlyTheMembersSeatInItsLiveSession() {
         connect(member, study, session);
         var leaderSeat = connect(leader, study, session);
-        long otherStudy = createStudy();
-        addToStudy(otherStudy, member);
-        long otherSession = startSession(otherStudy);
+        long otherStudy = fixture.createStudy();
+        fixture.addToStudy(otherStudy, member);
+        long otherSession = fixture.startSession(otherStudy);
         var otherSeat = connect(member, otherStudy, otherSession);
         clearTasks(session);
         clearTasks(otherSession);
@@ -145,13 +135,13 @@ class LiveDisconnectIntegrationTest {
 
     @Test
     void leavingRequestsDisconnectOnlyWhileASessionIsLiveEvenWithoutASeat() {
-        long another = register();
-        addToStudy(study, another);
+        long another = fixture.register();
+        fixture.addToStudy(study, another);
         studies.leave(another, study);
         assertThat(tasksOf(session)).as("알림을 잃어 자리 없이 접속해 있을 수 있다").containsExactly(another);
 
         sessions.end(leader, study, session);
-        long preparing = createSession(study);
+        long preparing = fixture.createSession(study);
         studies.leave(member, study);
         assertThat(tasksOf(session)).containsExactly(another);
         assertThat(tasksOf(preparing)).isEmpty();
@@ -159,20 +149,20 @@ class LiveDisconnectIntegrationTest {
 
     @Test
     void withdrawingRequestsDisconnectInEveryLiveSessionOfTheStudiesStillJoinedEvenWithoutASeat() {
-        long otherStudy = createStudy();
-        addToStudy(otherStudy, member);
-        long otherSession = startSession(otherStudy);
-        long endedStudy = createStudy();
-        addToStudy(endedStudy, member);
-        long ended = startSession(endedStudy);
+        long otherStudy = fixture.createStudy();
+        fixture.addToStudy(otherStudy, member);
+        long otherSession = fixture.startSession(otherStudy);
+        long endedStudy = fixture.createStudy();
+        fixture.addToStudy(endedStudy, member);
+        long ended = fixture.startSession(endedStudy);
         sessions.end(leader, endedStudy, ended);
-        long preparing = createSession(endedStudy);
-        long leftStudy = createStudy();
-        addToStudy(leftStudy, member);
+        long preparing = fixture.createSession(endedStudy);
+        long leftStudy = fixture.createStudy();
+        fixture.addToStudy(leftStudy, member);
         studies.leave(member, leftStudy);
-        long startedAfterLeaving = startSession(leftStudy);
+        long startedAfterLeaving = fixture.startSession(leftStudy);
 
-        withdrawal.withdraw(member, new WithdrawalIn(PASSWORD));
+        withdrawal.withdraw(member, new WithdrawalIn(LiveFixture.PASSWORD));
 
         assertThat(tasksOf(session)).containsExactly(member);
         assertThat(tasksOf(otherSession)).containsExactly(member);
@@ -185,8 +175,8 @@ class LiveDisconnectIntegrationTest {
     @Test
     void withoutLiveKitSettingsLeavingRequestsDisconnectOnlyIfASeatWasFreed() {
         when(rooms.isConfigured()).thenReturn(false);
-        long withoutSeat = register();
-        addToStudy(study, withoutSeat);
+        long withoutSeat = fixture.register();
+        fixture.addToStudy(study, withoutSeat);
         connect(member, study, session);
         clearTasks(session);
 
@@ -200,7 +190,7 @@ class LiveDisconnectIntegrationTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void leavingTheLiveRoomFreesTheSeatWhetherOrNotTheConnectionWasConfirmed(boolean confirmed) throws Exception {
-        var reservation = confirmed ? connect(member, study, session) : reserve(member, study, session);
+        var reservation = confirmed ? connect(member, study, session) : fixture.reserve(member, study, session);
         var leaderSeat = connect(leader, study, session);
         clearTasks(session);
 
@@ -268,10 +258,10 @@ class LiveDisconnectIntegrationTest {
     void leavingAnInaccessibleStudyOrSessionIsNotFound() throws Exception {
         var reservation = connect(member, study, session);
         clearTasks(session);
-        long otherStudy = createStudy();
-        long otherSession = startSession(otherStudy);
+        long otherStudy = fixture.createStudy();
+        long otherSession = fixture.startSession(otherStudy);
 
-        rejects(leaveLive(register(), study, session, reservation), StudyErrorCode.STUDY_NOT_FOUND);
+        rejects(leaveLive(fixture.register(), study, session, reservation), StudyErrorCode.STUDY_NOT_FOUND);
         rejects(leaveLive(member, otherStudy, otherSession, reservation), StudyErrorCode.STUDY_NOT_FOUND);
         rejects(leaveLive(member, Long.MAX_VALUE, session, reservation), StudyErrorCode.STUDY_NOT_FOUND);
         rejects(leaveLive(member, study, otherSession, reservation), SessionErrorCode.MISSING);
@@ -324,8 +314,8 @@ class LiveDisconnectIntegrationTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void reenteringAfterTheReservationExpiredDisconnectsOnlyTheOldDevice(boolean seatTakenByAnother) {
-        var old = reserve(member, study, session);
-        expire(member);
+        var old = fixture.reserve(member, study, session);
+        fixture.expireAfterSeconds(session, member, -60);
         var expectedSeats = new HashMap<Long, UUID>();
         if (seatTakenByAnother) {
             expectedSeats.put(leader, connect(leader, study, session));
@@ -364,8 +354,8 @@ class LiveDisconnectIntegrationTest {
     /** 참가 알림이 늦으면 접속한 뒤에도 예약이 만료된 것으로 보일 수 있다. */
     @Test
     void connectionOfTheCurrentSeatIsKeptEvenIfItsReservationExpired() {
-        var current = reserve(member, study, session);
-        expire(member);
+        var current = fixture.reserve(member, study, session);
+        fixture.expireAfterSeconds(session, member, -60);
         when(rooms.listConnections(session)).thenReturn(List.of(connection(member, current)));
 
         disconnects.processDue();
@@ -398,7 +388,7 @@ class LiveDisconnectIntegrationTest {
         var reservation = connect(member, study, session);
         clearTasks(session);
         var changes = Map.<String, Runnable>of(
-                "입장", () -> reserve(leader, study, session),
+                "입장", () -> fixture.reserve(leader, study, session),
                 "스터디 나가기", () -> studies.leave(member, study),
                 "화상 나가기", () -> liveEntry.leave(member, study, session, reservation),
                 "기기 전환", () -> switchDevice(member, study, session, reservation),
@@ -562,24 +552,24 @@ class LiveDisconnectIntegrationTest {
     }
 
     @Test
-    void processingIsScheduledWithAOneSecondDelayAndTheSchedulerHasThreeThreads(
+    void processingIsScheduledWithAOneSecondDelayAndTheSchedulerHasFourThreads(
             @Autowired List<ScheduledTaskHolder> holders, @Value("${spring.task.scheduling.pool.size:1}") int poolSize) {
         assertThat(holders).flatExtracting(ScheduledTaskHolder::getScheduledTasks)
                 .filteredOn(task -> task.toString().endsWith("LiveDisconnectService.processDue"))
                 .singleElement().satisfies(task -> assertThat(task.getTask()).isInstanceOfSatisfying(FixedDelayTask.class,
                         delay -> assertThat(delay.getIntervalDuration()).isEqualTo(Duration.ofSeconds(1))));
-        assertThat(poolSize).isEqualTo(3);
+        assertThat(poolSize).isEqualTo(4);
     }
 
     /** 순서가 섞이면 같은 회차들을 잠그는 다른 요청과 교착될 수 있다. */
     @Test
     void leavingLocksSessionsInIdOrderAndBeforeTheirSeats() throws Exception {
-        long laterStudy = createStudy();
-        addToStudy(laterStudy, member);
+        long laterStudy = fixture.createStudy();
+        fixture.addToStudy(laterStudy, member);
         // 스터디 ID 순서와 회차 ID 순서를 반대로 만든다.
-        long first = startSession(laterStudy);
+        long first = fixture.startSession(laterStudy);
         sessions.end(leader, study, session);
-        long second = startSession(study);
+        long second = fixture.startSession(study);
         connect(member, laterStudy, first);
         connect(member, study, second);
 
@@ -609,11 +599,6 @@ class LiveDisconnectIntegrationTest {
         assertThat(seatsOf(second)).isEmpty();
     }
 
-    private void expire(long userId) {
-        db.update("update session_entry_seats set expires_at=utc_timestamp(6) - interval 1 minute where session_id=? and user_id=?",
-                session, userId);
-    }
-
     /** 준비하며 입장할 때 생긴 작업을 지워, 확인하려는 동작이 남긴 작업만 보이게 한다. */
     private void clearTasks(long sessionId) {
         db.update("delete from live_disconnect_tasks where session_id=?", sessionId);
@@ -638,38 +623,8 @@ class LiveDisconnectIntegrationTest {
         db.queryForObject("select id from study_sessions where id=? for update" + option, Long.class, id);
     }
 
-    private long register() {
-        long id = registration.registerEmail(UUID.randomUUID() + "@example.test", "{noop}" + PASSWORD, "참가자");
-        accounts.add(id);
-        return id;
-    }
-
-    private long createStudy() {
-        return studies.create(leader, new StudyCreateIn("스터디", "학습", null, Map.of())).id();
-    }
-
-    private void addToStudy(long studyId, long userId) {
-        db.update("insert into study_members(study_id,user_id) values (?,?)", studyId, userId);
-    }
-
-    private long createSession(long studyId) {
-        return sessions.create(leader, studyId, UUID.randomUUID(),
-                new SessionCreateIn("회차", "목표", null, null, null, null)).id();
-    }
-
-    private long startSession(long studyId) {
-        long id = createSession(studyId);
-        sessions.start(leader, studyId, id);
-        return id;
-    }
-
-    private UUID reserve(long userId, long studyId, long sessionId) {
-        return ((SessionSeatDecision.Reserved) liveEntry.join(
-                userId, studyId, sessionId, false, UUID.randomUUID(), null)).reservationId();
-    }
-
     private UUID connect(long userId, long studyId, long sessionId) {
-        var reservation = reserve(userId, studyId, sessionId);
+        var reservation = fixture.reserve(userId, studyId, sessionId);
         assertThat(liveEntry.confirmReservation(userId, studyId, sessionId, reservation, JOINED_AT_MS)).isTrue();
         return reservation;
     }
