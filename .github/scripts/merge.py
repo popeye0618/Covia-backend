@@ -35,34 +35,36 @@ def needs_human(files):
     return sorted(n for n in names if not AUTO.search(n) or PROTECTED.search(n))
 
 
-def file_list(files, limit):
+def file_list(files):
     lines = []
-    for name in files[:limit]:
+    for name in files[:50]:
         label = escape(" ".join(name.splitlines()), quote=False).replace("@", "@\u200b")
         lines.append(f"- `{label}`")
-    if len(files) > limit:
-        lines.append(f"- 그 외 {len(files) - limit}개")
+    if len(files) > len(lines):
+        lines.append(f"- 그 외 {len(files) - len(lines)}개")
     return "\n".join(lines)
 
 
 def notice(api, pull, text):
     comments = f"{api}/issues/{pull['number']}/comments"
-    found = gh("api", "--paginate", comments, "--jq",
-               f'.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("{MARKER}")))'
-               ' | {id, body}')
-    previous = [json.loads(line) for line in found.splitlines()]
-    body = (f"{MARKER}\n{text}\n\n기준 커밋 `{pull['head']['sha'][:7]}`\n"
-            "이후 새 커밋이 올라왔다면 AI 검증 댓글에서 최신 결과를 확인해 주세요.")
-    if any(comment["body"] == body for comment in previous):
-        return
+    found = gh("api", "--paginate", comments, "--jq", ".[] | {id, body, login: .user.login}")
+    body = f"{MARKER}\n{text}\n\n기준 커밋 `{pull['head']['sha'][:7]}`"
+    previous = []
+    for line in found.splitlines():
+        comment = json.loads(line)
+        if comment["login"] != "github-actions[bot]" or not comment["body"].startswith(MARKER):
+            continue
+        if comment["body"] == body:
+            return
+        previous.append(comment["id"])
 
     # 기존 댓글을 수정하면 알림이 가지 않는다.
     gh("api", comments, "--input", "-", "--silent", input=json.dumps({"body": body}))
-    for comment in previous:
+    for comment_id in previous:
         try:
-            gh("api", "-X", "DELETE", f"{api}/issues/comments/{comment['id']}", "--silent")
+            gh("api", "-X", "DELETE", f"{api}/issues/comments/{comment_id}", "--silent")
         except (RuntimeError, OSError) as error:
-            print(f"이전 머지 안내 댓글 {comment['id']}을 지우지 못했습니다. {error}")
+            print(f"이전 머지 안내 댓글 {comment_id}을 지우지 못했습니다. {error}")
 
 
 def eligible(pull, repo, sha):
@@ -97,25 +99,25 @@ def main(repo, sha):
     pull = json.loads(gh("api", f"{api}/pulls/{number}"))
     if not eligible(pull, repo, sha):
         return "대상 없음"
-    title = "## 🟡 머지할 차례입니다\n\n"
+    title = "## 검증 통과 · 수동 머지 대상\n\n"
     # 파일 목록 API는 3,000개까지만 준다. 전부 확인하지 못하면 자동 머지하지 않는다.
     if len(files) != pull["changed_files"]:
-        notice(api, pull, title + "변경된 파일을 모두 확인하지 못했습니다. 전체 변경 내용을 확인한 뒤 머지해 주세요.")
+        notice(api, pull, title + "변경 파일을 모두 확인하지 못했습니다.")
         return "사람 확인"
     if AI_HUMAN in (ai["description"] or ""):
-        notice(api, pull, title + "AI 검증 댓글을 읽고 문제가 없으면 머지해 주세요.")
+        notice(api, pull, title + "수동 머지 사유는 AI 검증 댓글의 ‘주요 변경’ 또는 ‘수동 머지 대상 파일’에 있습니다.")
         return "사람 확인"
     reasons = needs_human(files)
     if reasons:
-        notice(api, pull, title + "아래 파일의 변경 내용을 확인한 뒤 머지해 주세요.\n\n" + file_list(reasons, 50))
+        notice(api, pull, title + file_list(reasons))
         return "사람 확인"
 
     try:
         gh("pr", "merge", str(number), "--repo", repo, "--rebase", "--match-head-commit", sha)
     except RuntimeError:
-        notice(api, pull, "## 🟠 자동 머지하지 못했습니다\n\n"
-                          "브랜치가 최신 main보다 뒤처졌거나 충돌이 있다면 개발 AI에게 브랜치를 갱신해 푸시하고 "
-                          "AI 검증을 다시 실행해 달라고 요청해 주세요. 그 외에는 PR 머지 워크플로의 로그를 확인해 주세요.")
+        notice(api, pull, "## 검증 통과 · 자동 머지 실패\n\n"
+                          "브랜치가 최신 main보다 뒤처졌거나 충돌이 있을 수 있습니다. "
+                          "오류 로그는 GitHub Actions의 ‘PR 머지’ 워크플로에 있습니다.")
         raise
 
     branch = pull["head"]["ref"]
