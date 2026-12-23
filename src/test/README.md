@@ -140,7 +140,7 @@ V15 적용 후 모든 API 인스턴스가 진행 중 회차의 스터디 종료�
 
 회차와 첨부 경합, 강퇴된 회원의 같은 회차 재입장 차단은 [회차 통합 테스트](java/com/covia/api/studysession/StudySessionIntegrationTest.java)에서 검증한다. `COVIA_MIGRATION_TEST_URL`에 별도의 **빈 검증 DB**를 지정하면 V15 이관 시 기존 스터디·초대 보존과 V16 이관 시 기존 회차 보존도 검증한다. 실제 로그인·파일 검사·다운로드의 브라우저 인수 절차는 [웹 실행 안내](../../../frontend/README.md)에 있다.
 
-화상 입장 자리는 한 회차에 6개다. 서비스 테스트에서는 같은 기기의 재요청이 동일한 예약을 반환하고, 다른 기기는 현재 예약 ID로 전환을 확인해야 교체되는지 검증한다. 미확정 예약은 2분 후 재사용할 수 있다. 연결 확정·해제에는 해당 예약 ID를 사용한다. 교체된 기기의 늦은 확정·해제 요청은 새 자리에 영향을 주지 않는다. V17 이관 테스트에는 진행 중 회차와 기존 강퇴 기록을, V18 이관 테스트에는 예약·확정·빈 자리를 포함한다. 웹훅 API 테스트의 잠금 검사는 `performance_schema.data_lock_waits`를 조회하므로 DB 계정에 그 권한이 필요하다.
+화상 입장 자리는 한 회차에 6개다. 서비스 테스트에서는 같은 기기의 재요청이 동일한 예약을 반환하고, 다른 기기는 현재 예약 ID로 전환을 확인해야 교체되는지 검증한다. 미확정 예약은 2분 후 재사용할 수 있다. 연결 확정·해제에는 해당 예약 ID를 사용한다. 교체된 기기의 늦은 확정·해제 요청은 새 자리에 영향을 주지 않는다. V17 이관 테스트에는 진행 중 회차와 기존 강퇴 기록을, V18 이관 테스트에는 예약·확정·빈 자리를 포함한다. 웹훅과 알림 유실 보정 테스트의 잠금 검사는 `performance_schema`의 `data_lock_waits`와 `threads`를 조회하므로 DB 계정에 그 권한이 필요하다.
 
 화상 입장은 `POST /api/studies/{studyId}/sessions/{sessionId}/live/join`이다. 정상 응답은 `READY`(LiveKit 주소와 토큰) 또는 `SWITCH_REQUIRED`(현재 예약 ID)다. 기기를 바꾸려면 받은 예약 ID를 `confirmedReservationId`로 다시 보낸다. 같은 기기의 재요청은 기존 예약 ID를 돌려주므로, 화상에서 나간 뒤 다시 입장하려면 나가기 응답을 받은 다음에 요청한다. [서비스 테스트](java/com/covia/api/studysession/service/LiveJoinServiceTest.java)는 토큰의 서명·권한·만료를, [API 테스트](java/com/covia/api/studysession/LiveJoinApiIntegrationTest.java)는 응답과 거절, 예약 롤백을 LiveKit 서버 없이 검증한다. 실제 화상 연결은 이 테스트의 범위가 아니다. 직접 확인할 때는 `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`을 LiveKit 서버에 등록한 값으로 설정한다.
 
