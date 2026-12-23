@@ -116,8 +116,7 @@ class LiveJoinApiIntegrationTest {
         var claims = LiveTokenVerifier.verify((String) data.get("participantToken"), SECRET);
         assertThat(LiveTokenVerifier.expiry(claims)).isEqualTo(expiresAt);
         assertThat(claims).containsEntry("iss", KEY)
-                .containsEntry("sub", "member-" + member)
-                .containsEntry("metadata", data.get("reservationId"));
+                .containsEntry("sub", "member-" + member + "-" + data.get("reservationId"));
         assertThat(claims.get("video")).asInstanceOf(InstanceOfAssertFactories.MAP)
                 .containsEntry("room", "session-" + session);
         assertThat(response).doesNotContain(SECRET);
@@ -142,7 +141,7 @@ class LiveJoinApiIntegrationTest {
                 .containsEntry("reservationId", reservationOf(session, member));
         assertThat(switched.get("reservationId")).isNotEqualTo(original.get("reservationId"));
         assertThat(LiveTokenVerifier.verify((String) switched.get("participantToken"), SECRET))
-                .containsEntry("metadata", switched.get("reservationId"));
+                .containsEntry("sub", "member-" + member + "-" + switched.get("reservationId"));
     }
 
     @Test

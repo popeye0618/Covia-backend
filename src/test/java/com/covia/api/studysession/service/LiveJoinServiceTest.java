@@ -81,8 +81,8 @@ class LiveJoinServiceTest {
 
         assertThat(claims(join(service)))
                 .containsEntry("iss", KEY)
-                .containsEntry("sub", "member-" + USER)
-                .containsEntry("metadata", RESERVATION.toString());
+                .containsEntry("sub", "member-" + USER + "-" + RESERVATION)
+                .doesNotContainKey("metadata");
     }
 
     @Test

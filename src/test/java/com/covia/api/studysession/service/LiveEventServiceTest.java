@@ -6,6 +6,7 @@ import com.covia.api.study.error.StudyErrorCode;
 import com.covia.api.studysession.LiveWebhook;
 import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.repository.StudySessionRepository;
+import com.covia.api.studysession.service.LiveRoomClient.Connection;
 import io.livekit.server.AccessToken;
 import io.livekit.server.RoomJoin;
 import io.livekit.server.RoomName;
@@ -16,7 +17,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.CannotAcquireLockException;
 
@@ -46,6 +46,8 @@ class LiveEventServiceTest {
     private static final long STUDY = 22;
     private static final long SESSION = 33;
     private static final UUID RESERVATION = UUID.randomUUID();
+    private static final Connection CONNECTION = new Connection(USER, RESERVATION);
+    private static final String IDENTITY = "member-" + USER + "-" + RESERVATION;
     private static final String SID = "PA_CYMyxsdk7oaa";
     private static final long JOINED_AT_MS = 1_797_987_854_195L;
 
@@ -63,7 +65,7 @@ class LiveEventServiceTest {
     void joiningWithTheCurrentReservationConfirmsTheSeat() throws Exception {
         when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenReturn(true);
 
-        receive(joined(RESERVATION.toString()));
+        receive(joined(RESERVATION));
 
         verify(seats).confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS);
         verifyNoInteractions(rooms);
@@ -73,9 +75,9 @@ class LiveEventServiceTest {
     void joiningWithAReservationThatIsNoLongerCurrentIsDisconnected() throws Exception {
         when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenReturn(false);
 
-        receive(joined(RESERVATION.toString()));
+        receive(joined(RESERVATION));
 
-        verify(rooms).disconnect(SESSION, USER, SID);
+        verify(rooms).disconnect(SESSION, CONNECTION, SID);
     }
 
     static List<ErrorCode> ineligible() {
@@ -87,27 +89,18 @@ class LiveEventServiceTest {
     void joiningWithoutEligibilityIsDisconnected(ErrorCode reason) throws Exception {
         when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenThrow(new BizException(reason));
 
-        receive(joined(RESERVATION.toString()));
+        receive(joined(RESERVATION));
 
-        verify(rooms).disconnect(SESSION, USER, SID);
+        verify(rooms).disconnect(SESSION, CONNECTION, SID);
     }
 
     @Test
     void joiningARoomWithoutASessionIsDisconnected() throws Exception {
         when(sessions.findStudyId(SESSION)).thenReturn(Optional.empty());
 
-        receive(joined(RESERVATION.toString()));
+        receive(joined(RESERVATION));
 
-        verify(rooms).disconnect(SESSION, USER, SID);
-    }
-
-    @ParameterizedTest
-    @NullSource
-    @ValueSource(strings = "R5")
-    void joiningWithoutAReservationIdIsDisconnected(String metadata) throws Exception {
-        receive(joined(metadata));
-
-        verify(rooms).disconnect(SESSION, USER, SID);
+        verify(rooms).disconnect(SESSION, CONNECTION, SID);
     }
 
     static List<RuntimeException> serverErrors() {
@@ -119,7 +112,7 @@ class LiveEventServiceTest {
     void serverErrorWhileConfirmingIsReportedWithoutDisconnecting(RuntimeException error) {
         when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenThrow(error);
 
-        assertServerError(() -> receive(joined(RESERVATION.toString())));
+        assertServerError(() -> receive(joined(RESERVATION)));
         verifyNoInteractions(rooms);
     }
 
@@ -127,15 +120,15 @@ class LiveEventServiceTest {
     void serverErrorWhileFindingTheSessionIsReportedWithoutDisconnecting() {
         when(sessions.findStudyId(SESSION)).thenThrow(new CannotAcquireLockException("DB 오류"));
 
-        assertServerError(() -> receive(joined(RESERVATION.toString())));
+        assertServerError(() -> receive(joined(RESERVATION)));
         verifyNoInteractions(rooms);
     }
 
     @Test
     void failureToDisconnectIsReported() {
-        doThrow(new IllegalStateException("LiveKit 요청 실패")).when(rooms).disconnect(SESSION, USER, SID);
+        doThrow(new IllegalStateException("LiveKit 요청 실패")).when(rooms).disconnect(SESSION, CONNECTION, SID);
 
-        assertServerError(() -> receive(joined(RESERVATION.toString())));
+        assertServerError(() -> receive(joined(RESERVATION)));
     }
 
     static Stream<Arguments> endings() {
@@ -151,7 +144,7 @@ class LiveEventServiceTest {
     @MethodSource("endings")
     void onlyAnEndByTheServerReleasesTheSeatAndAnyOtherEndHoldsIt(String event, String reason, boolean released)
             throws Exception {
-        receive(event(event, "session-" + SESSION, "member-" + USER, RESERVATION.toString(), reason));
+        receive(event(event, "session-" + SESSION, IDENTITY, reason));
 
         if (released) {
             verify(seats).releaseReservation(USER, SESSION, RESERVATION, JOINED_AT_MS);
@@ -163,39 +156,34 @@ class LiveEventServiceTest {
     }
 
     @ParameterizedTest
-    @CsvSource(value = {"null,PARTICIPANT_REMOVED", "R5,PARTICIPANT_REMOVED", "R5,CONNECTION_TIMEOUT"}, nullValues = "null")
-    void leavingWithoutAReservationIdChangesNoSeat(String metadata, String reason) throws Exception {
-        receive(event("participant_left", "session-" + SESSION, "member-" + USER, metadata, reason));
-
-        verifyNoInteractions(seats, rooms);
-    }
-
-    @ParameterizedTest
     @ValueSource(strings = {"PARTICIPANT_REMOVED", "CONNECTION_TIMEOUT"})
     void serverErrorWhileLeavingIsReported(String reason) {
         var error = new CannotAcquireLockException("DB 오류");
         when(seats.releaseReservation(anyLong(), anyLong(), any(), anyLong())).thenThrow(error);
         when(seats.holdReservation(anyLong(), anyLong(), any(), anyLong())).thenThrow(error);
 
-        assertServerError(() -> receive(event("participant_left", "session-" + SESSION, "member-" + USER,
-                RESERVATION.toString(), reason)));
+        assertServerError(() -> receive(event("participant_left", "session-" + SESSION, IDENTITY, reason)));
     }
 
     @ParameterizedTest
-    @CsvSource({
-            "lobby,member-11", "session-,member-11", "session-33a,member-11", "session-99999999999999999999,member-11",
-            "session-33,guest-11", "session-33,member-", "session-33,member-11a", "session-33,member-99999999999999999999"
-    })
-    void eventsOfOtherRoomsAndIdentitiesAreIgnored(String room, String identity) throws Exception {
-        receive(event("participant_joined", room, identity, RESERVATION.toString(), null));
-        receive(event("participant_left", room, identity, RESERVATION.toString(), "PARTICIPANT_REMOVED"));
+    @ValueSource(strings = {"lobby", "session-", "session-33a", "session-99999999999999999999"})
+    void eventsOfOtherRoomsAreIgnored(String room) throws Exception {
+        assertIgnored(room, IDENTITY);
+    }
 
-        verifyNoInteractions(seats, sessions, rooms);
+    /** 예약 ID가 없거나 형식이 틀린 연결은 내보낼 대상도 아니다. */
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "member-11", "member-11-", "member-11-R5", "member-11-1-1-1-1-1", "member-11-%s-1", "member-11%s",
+            "%s", "member-%s", "member--%s", "member-11a-%s", "member-99999999999999999999-%s", "guest-11-%s"
+    })
+    void eventsOfOtherIdentitiesAreIgnored(String identity) throws Exception {
+        assertIgnored("session-" + SESSION, identity.replace("%s", RESERVATION.toString()));
     }
 
     @Test
     void otherEventsAreIgnored() throws Exception {
-        receive(event("track_published", "session-" + SESSION, "member-" + USER, RESERVATION.toString(), null));
+        receive(event("track_published", "session-" + SESSION, IDENTITY, null));
         receive("{\"event\":\"room_started\",\"room\":{\"name\":\"session-" + SESSION + "\"}}");
 
         verifyNoInteractions(seats, sessions, rooms);
@@ -208,18 +196,17 @@ class LiveEventServiceTest {
     })
     void anyMissingSettingMakesEventsUnavailable(String url, String key, String secret) throws Exception {
         var unconfigured = new LiveEventService(seats, sessions, rooms, url, key, secret);
-        var body = joined(RESERVATION.toString());
+        var body = joined(RESERVATION);
         var authorization = LiveWebhook.sign(body, KEY, SECRET, Instant.now().plusSeconds(300));
 
         assertRejected(() -> unconfigured.handle(authorization, body), SessionErrorCode.LIVE_UNAVAILABLE);
     }
 
     static Stream<Arguments> invalidAuthorizations() throws Exception {
-        var body = joined(RESERVATION.toString());
+        var body = joined(RESERVATION);
         var valid = Instant.now().plusSeconds(300);
         var participantToken = new AccessToken(KEY, SECRET);
-        participantToken.setIdentity("member-" + USER);
-        participantToken.setMetadata(RESERVATION.toString());
+        participantToken.setIdentity(IDENTITY);
         participantToken.setExpiration(Date.from(valid));
         participantToken.addGrants(new RoomJoin(true), new RoomName("session-" + SESSION));
         return Stream.of(
@@ -229,14 +216,14 @@ class LiveEventServiceTest {
                 Arguments.of("다른 시크릿", LiveWebhook.sign(body, KEY, SECRET + "-other", valid)),
                 Arguments.of("다른 키", LiveWebhook.sign(body, "other-key", SECRET, valid)),
                 Arguments.of("만료", LiveWebhook.sign(body, KEY, SECRET, Instant.now().minusSeconds(600))),
-                Arguments.of("바뀐 본문", LiveWebhook.sign(joined(UUID.randomUUID().toString()), KEY, SECRET, valid)),
+                Arguments.of("바뀐 본문", LiveWebhook.sign(joined(UUID.randomUUID()), KEY, SECRET, valid)),
                 Arguments.of("참가 토큰", participantToken.toJwt()));
     }
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("invalidAuthorizations")
     void anythingButLiveKitsSignatureOfThisBodyIsRejected(String description, String authorization) {
-        assertRejected(() -> service.handle(authorization, joined(RESERVATION.toString())),
+        assertRejected(() -> service.handle(authorization, joined(RESERVATION)),
                 SessionErrorCode.INVALID_LIVE_SIGNATURE);
     }
 
@@ -244,7 +231,7 @@ class LiveEventServiceTest {
     @Test
     void eventFromAServerWithASlightlyFastClockIsAccepted() throws Exception {
         when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenReturn(true);
-        var body = joined(RESERVATION.toString());
+        var body = joined(RESERVATION);
 
         service.handle(LiveWebhook.sign(body, KEY, SECRET, Instant.now().plusSeconds(330)), body);
 
@@ -260,12 +247,19 @@ class LiveEventServiceTest {
         service.handle(LiveWebhook.sign(body, KEY, SECRET, Instant.now().plusSeconds(300)), body);
     }
 
-    private static String joined(String metadata) {
-        return event("participant_joined", "session-" + SESSION, "member-" + USER, metadata, null);
+    private void assertIgnored(String room, String identity) throws Exception {
+        receive(event("participant_joined", room, identity, null));
+        receive(event("participant_left", room, identity, "PARTICIPANT_REMOVED"));
+
+        verifyNoInteractions(seats, sessions, rooms);
     }
 
-    private static String event(String event, String room, String identity, String metadata, String reason) {
-        return LiveWebhook.participantEvent(event, room, identity, SID, JOINED_AT_MS, metadata, reason);
+    private static String joined(UUID reservationId) {
+        return event("participant_joined", "session-" + SESSION, "member-" + USER + "-" + reservationId, null);
+    }
+
+    private static String event(String event, String room, String identity, String reason) {
+        return LiveWebhook.participantEvent(event, room, identity, SID, JOINED_AT_MS, reason);
     }
 
     private void assertRejected(ThrowingCallable request, SessionErrorCode code) {

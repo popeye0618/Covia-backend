@@ -1,6 +1,7 @@
 package com.covia.api.studysession.service;
 
 import com.covia.api.studysession.LiveTokenVerifier;
+import com.covia.api.studysession.service.LiveRoomClient.Connection;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import livekit.LivekitModels;
@@ -12,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.FieldSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -22,6 +24,7 @@ import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -38,10 +41,15 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 class LiveRoomClientTest {
     private static final String KEY = "test-only-api-key";
     private static final String SECRET = "test-only-api-secret-that-is-not-used-anywhere-else";
+    private static final String LIST = "ListParticipants";
     private static final String LOOKUP = "GetParticipant";
     private static final String REMOVAL = "RemoveParticipant";
     private static final String DELETION = "DeleteRoom";
     private static final String SID = "PA_CYMyxsdk7oaa";
+    private static final List<String> REQUESTS = List.of(LIST, LOOKUP, REMOVAL, DELETION);
+    private static final Connection CONNECTION = new Connection(11, UUID.randomUUID());
+    private static final Connection SAME_MEMBER = new Connection(11, UUID.randomUUID());
+    private static final Connection OTHER_MEMBER = new Connection(12, UUID.randomUUID());
     private static final int SILENT = -1;
     private static final int ENDLESS = -2;
     private static final int WITHOUT_SID = -3;
@@ -54,12 +62,12 @@ class LiveRoomClientTest {
     private record Reply(int status, String body) {
     }
 
-    /** 방 session-33에 member-11이 SID로 접속해 있는 LiveKit이다. */
+    /** 방 session-33에 CONNECTION이 SID로 접속해 있는 LiveKit이다. */
     private final Map<String, Reply> replies = new ConcurrentHashMap<>(
-            Map.of(LOOKUP, OK, REMOVAL, OK, DELETION, OK));
+            Map.of(LIST, OK, LOOKUP, OK, REMOVAL, OK, DELETION, OK));
+    private final List<String> participants = new CopyOnWriteArrayList<>(List.of(identity(CONNECTION)));
     private final List<String> removed = new CopyOnWriteArrayList<>();
     private final List<String> deletedRooms = new CopyOnWriteArrayList<>();
-    private volatile String metadata = "";
     private final List<String> authorizations = new CopyOnWriteArrayList<>();
     private final CountDownLatch finished = new CountDownLatch(1);
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
@@ -84,9 +92,9 @@ class LiveRoomClientTest {
 
     @Test
     void currentConnectionIsRemovedWithRequestsSignedByTheApiKey() throws Exception {
-        client.disconnect(33, 11, SID);
+        client.disconnect(33, CONNECTION, SID);
 
-        assertThat(removed).containsExactly("session-33/member-11");
+        assertThat(removed).containsExactly("session-33/member-11-" + CONNECTION.reservationId());
         for (var authorization : authorizations) {
             assertThat(LiveTokenVerifier.verify(authorization.substring("Bearer ".length()), SECRET))
                     .containsEntry("iss", KEY);
@@ -94,8 +102,8 @@ class LiveRoomClientTest {
     }
 
     @Test
-    void newerConnectionOfTheSameMemberIsKept() {
-        client.disconnect(33, 11, "PA_olderConnection");
+    void newerConnectionOfTheSameReservationIsKept() {
+        client.disconnect(33, CONNECTION, "PA_olderConnection");
 
         assertThat(removed).isEmpty();
     }
@@ -104,7 +112,7 @@ class LiveRoomClientTest {
     void participantWhoAlreadyLeftNeedsNoRemoval() {
         replies.put(LOOKUP, NOT_FOUND);
 
-        client.disconnect(33, 11, SID);
+        client.disconnect(33, CONNECTION, SID);
 
         assertThat(removed).isEmpty();
     }
@@ -113,11 +121,12 @@ class LiveRoomClientTest {
     void participantWhoLeavesBeforeTheRemovalIsNotAnError() {
         replies.put(REMOVAL, NOT_FOUND);
 
-        assertThatCode(() -> client.disconnect(33, 11, SID)).doesNotThrowAnyException();
+        assertThatCode(() -> client.disconnect(33, CONNECTION, SID)).doesNotThrowAnyException();
+        assertThatCode(() -> client.remove(33, CONNECTION)).doesNotThrowAnyException();
     }
 
     static Stream<Arguments> otherNotFoundReplies() {
-        return Stream.of(LOOKUP, REMOVAL, DELETION).flatMap(request -> Stream.of(
+        return REQUESTS.stream().flatMap(request -> Stream.of(
                 "{\"code\":\"bad_route\",\"msg\":\"route not_found\"}", "404 page not found", "")
                 .map(body -> Arguments.of(request, body)));
     }
@@ -133,24 +142,31 @@ class LiveRoomClientTest {
     }
 
     @ParameterizedTest
-    @CsvSource({LOOKUP + ",401", LOOKUP + ",500", REMOVAL + ",401", REMOVAL + ",500",
-            DELETION + ",401", DELETION + ",500"})
-    void failureResponseIsReported(String request, int status) {
-        replies.put(request, new Reply(status, "{\"code\":\"error\",\"msg\":\"test\"}"));
-
-        assertThatThrownBy(commandUsing(request)).isInstanceOf(Exception.class);
+    @FieldSource("REQUESTS")
+    void failureResponseIsReported(String request) {
+        for (int status : List.of(401, 500)) {
+            replies.put(request, new Reply(status, "{\"code\":\"error\",\"msg\":\"test\"}"));
+            assertThatThrownBy(commandUsing(request)).isInstanceOf(Exception.class);
+        }
         assertThat(removed).isEmpty();
+    }
+
+    @Test
+    void failureToRemoveTheCurrentConnectionIsReported() {
+        replies.put(REMOVAL, new Reply(500, "{\"code\":\"internal\",\"msg\":\"test\"}"));
+
+        assertThatThrownBy(() -> client.disconnect(33, CONNECTION, SID)).isInstanceOf(Exception.class);
     }
 
     @Test
     void unreachableServerIsReportedWithItsCause() {
         liveKit.stop(0);
 
-        assertThatThrownBy(() -> client.disconnect(33, 11, SID)).hasRootCauseInstanceOf(ConnectException.class);
+        assertThatThrownBy(() -> client.listConnections(33)).hasRootCauseInstanceOf(ConnectException.class);
     }
 
     @ParameterizedTest
-    @CsvSource({LOOKUP + "," + SILENT, REMOVAL + "," + SILENT, DELETION + "," + SILENT, LOOKUP + "," + ENDLESS})
+    @CsvSource({LIST + "," + SILENT, LOOKUP + "," + SILENT, REMOVAL + "," + SILENT, DELETION + "," + SILENT, LOOKUP + "," + ENDLESS})
     void requestWithoutACompleteResponseIsAbandonedAsATimeout(String request, int behavior) {
         replies.put(request, new Reply(behavior, null));
 
@@ -159,33 +175,52 @@ class LiveRoomClientTest {
                 assertThatThrownBy(commandUsing(request)).hasStackTraceContaining("InterruptedIOException: timeout"));
     }
 
-    /** metadata는 원문 그대로다. 예약 ID인지는 호출한 쪽이 판단한다. */
-    @ParameterizedTest
-    @ValueSource(strings = {"6f1c2b9e-3d1f-4c55-9a53-0b8f5d2c7a10", "R5", ""})
-    void currentConnectionIsFoundWithItsMetadata(String value) {
-        metadata = value;
+    @Test
+    void connectionsOfEveryMemberInTheRoomAreListed() {
+        participants.addAll(List.of(identity(SAME_MEMBER), identity(OTHER_MEMBER)));
 
-        assertThat(client.findConnection(33, 11)).contains(new LiveRoomClient.Connection(SID, value));
+        assertThat(client.listConnections(33)).containsExactlyInAnyOrder(CONNECTION, SAME_MEMBER, OTHER_MEMBER);
     }
 
     @Test
-    void memberWhoIsNotInTheRoomHasNoConnection() {
-        assertThat(client.findConnection(33, 12)).isEmpty();
+    void participantsWithOtherIdentitiesAreNotListed() {
+        participants.addAll(0, List.of("member-11", "member-11-R5", "member-11-1-1-1-1-1",
+                "guest-11-" + CONNECTION.reservationId(), ""));
+
+        assertThat(client.listConnections(33)).containsExactly(CONNECTION);
     }
 
-    static List<Reply> lookupsWithoutAnAnswer() {
-        return List.of(NO_CONTENT, new Reply(WITHOUT_SID, null), new Reply(404, "404 page not found"), new Reply(500, ""));
+    /** 참가자가 없으면 protobuf 본문의 길이가 0이다. 본문이 없는 204와 다르다. */
+    @Test
+    void emptyRoomHasNoConnections() {
+        participants.clear();
+
+        assertThat(client.listConnections(33)).isEmpty();
+    }
+
+    @Test
+    void missingRoomHasNoConnections() {
+        assertThat(client.listConnections(34)).isEmpty();
     }
 
     /** 접속 여부를 알 수 없는 응답이다. 이미 나간 것으로 보면 자격 없는 연결이 남는다. */
-    @ParameterizedTest
-    @MethodSource("lookupsWithoutAnAnswer")
-    void lookupThatDoesNotTellWhetherTheMemberIsConnectedIsReported(Reply reply) {
-        replies.put(LOOKUP, reply);
+    @Test
+    void successWithoutAnAnswerIsReported() {
+        replies.put(LIST, NO_CONTENT);
+        assertThatThrownBy(() -> client.listConnections(33)).isInstanceOf(Exception.class);
 
-        assertThatThrownBy(() -> client.findConnection(33, 11)).isInstanceOf(Exception.class);
-        assertThatThrownBy(() -> client.disconnect(33, 11, SID)).isInstanceOf(Exception.class);
+        for (var reply : List.of(NO_CONTENT, new Reply(WITHOUT_SID, null))) {
+            replies.put(LOOKUP, reply);
+            assertThatThrownBy(() -> client.disconnect(33, CONNECTION, SID)).isInstanceOf(Exception.class);
+        }
         assertThat(removed).isEmpty();
+    }
+
+    @Test
+    void onlyTheConnectionOfTheReservationIsRemoved() {
+        client.remove(33, SAME_MEMBER);
+
+        assertThat(removed).containsExactly("session-33/" + identity(SAME_MEMBER));
     }
 
     @ParameterizedTest
@@ -226,9 +261,18 @@ class LiveRoomClientTest {
         assertThatCode(() -> new LiveRoomClient(blank, blank, blank)).doesNotThrowAnyException();
     }
 
-    /** 해당 LiveKit 요청을 보내게 되는 명령이다. 연결 제거는 조회한 뒤에 제거를 요청한다. */
+    private static String identity(Connection connection) {
+        return "member-" + connection.userId() + "-" + connection.reservationId();
+    }
+
+    /** 해당 LiveKit 요청을 보내게 되는 명령이다. */
     private ThrowingCallable commandUsing(String request) {
-        return request.equals(DELETION) ? () -> client.deleteRoom(33) : () -> client.disconnect(33, 11, SID);
+        return switch (request) {
+            case LIST -> () -> client.listConnections(33);
+            case LOOKUP -> () -> client.disconnect(33, CONNECTION, SID);
+            case REMOVAL -> () -> client.remove(33, CONNECTION);
+            default -> () -> client.deleteRoom(33);
+        };
     }
 
     private void reply(HttpExchange exchange) throws IOException {
@@ -245,20 +289,29 @@ class LiveRoomClientTest {
                 sendForever(exchange);
             } else if (reply.status() == WITHOUT_SID) {
                 send(exchange, 200, "application/protobuf",
-                        LivekitModels.ParticipantInfo.newBuilder().setIdentity("member-11").build().toByteArray());
+                        LivekitModels.ParticipantInfo.newBuilder().setIdentity(identity(CONNECTION)).build().toByteArray());
             } else if (reply.status() != 200) {
                 send(exchange, reply.status(), "application/json", reply.body().getBytes());
             } else if (request.equals(DELETION)) {
                 deletedRooms.add(LivekitRoom.DeleteRoomRequest.parseFrom(body).getRoom());
                 send(exchange, 200, "application/protobuf", new byte[0]);
+            } else if (request.equals(LIST)) {
+                if (!LivekitRoom.ListParticipantsRequest.parseFrom(body).getRoom().equals("session-33")) {
+                    send(exchange, NOT_FOUND.status(), "application/json", NOT_FOUND.body().getBytes());
+                    return;
+                }
+                var list = LivekitRoom.ListParticipantsResponse.newBuilder();
+                participants.forEach(identity -> list.addParticipants(
+                        LivekitModels.ParticipantInfo.newBuilder().setSid(SID).setIdentity(identity)));
+                send(exchange, 200, "application/protobuf", list.build().toByteArray());
             } else if (request.equals(LOOKUP)) {
                 var target = LivekitRoom.RoomParticipantIdentity.parseFrom(body);
-                if (!target.getRoom().equals("session-33") || !target.getIdentity().equals("member-11")) {
+                if (!target.getRoom().equals("session-33") || !participants.contains(target.getIdentity())) {
                     send(exchange, NOT_FOUND.status(), "application/json", NOT_FOUND.body().getBytes());
                     return;
                 }
                 send(exchange, 200, "application/protobuf", LivekitModels.ParticipantInfo.newBuilder()
-                        .setSid(SID).setIdentity(target.getIdentity()).setMetadata(metadata).build().toByteArray());
+                        .setSid(SID).setIdentity(target.getIdentity()).build().toByteArray());
             } else {
                 var target = LivekitRoom.RoomParticipantIdentity.parseFrom(body);
                 removed.add(target.getRoom() + "/" + target.getIdentity());

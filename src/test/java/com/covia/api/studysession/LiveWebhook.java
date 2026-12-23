@@ -20,17 +20,14 @@ public final class LiveWebhook {
     private LiveWebhook() {
     }
 
-    /** LiveKit 1.14.1이 보낸 본문과 같은 모양이다. 값이 없는 metadata와 reason은 실제처럼 필드를 생략한다. */
+    /** LiveKit 1.14.1이 보낸 본문과 같은 모양이다. 참가 토큰에 metadata가 없고, 값이 없는 필드는 실제처럼 생략한다. */
     public static String participantEvent(String event, String room, String identity, String participantSid,
-                                          long joinedAtMs, String metadata, String reason) {
+                                          long joinedAtMs, String reason) {
         var participant = new LinkedHashMap<String, Object>();
         participant.put("sid", participantSid);
         participant.put("identity", identity);
         participant.put("name", "member");
         participant.put("state", event.equals("participant_joined") ? "ACTIVE" : "DISCONNECTED");
-        if (metadata != null) {
-            participant.put("metadata", metadata);
-        }
         participant.put("joinedAt", String.valueOf(joinedAtMs / 1000));
         participant.put("joinedAtMs", String.valueOf(joinedAtMs));
         participant.put("permission", Map.of("canSubscribe", true, "canPublish", true));
