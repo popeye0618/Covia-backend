@@ -156,6 +156,8 @@ def verify(record):
         if args[:3] == ("gh", "pr", "view"):
             return json.dumps({**PR, "title": "t", "body": describe(), "headRefOid": "abc",
                                "url": "https://example.test/o/r/pull/7"})
+        if "markdown" in args:
+            return json.loads(kwargs["input"])["text"]
         if "--input" in args:
             record("comment", json.loads(kwargs["input"])["body"])
         for arg in args:
@@ -167,17 +169,10 @@ def verify(record):
         return review.main("7")
 
 
-def describe(changes=None, newline="\n"):
-    """PR 본문. 값이 None인 항목은 제목째 뺀다."""
-    sections = {**SECTIONS, **(changes or {})}
-    text = "\n\n".join(f"## {name}\n\n{text}" for name, text in sections.items() if text is not None)
-    return text.replace("\n", newline)
-
-
-# 접힌 영역이나 코드 블록 안에만 항목이 있는 본문. 닫지 않으면 본문 끝까지 이어진다.
-HIDDEN = tuple(text.format(describe()) for text in (
-    "<details>\n<summary>예시</summary>\n\n{}\n\n</details>", "<details>\n\n{}", "```md\n{}\n```", "~~~\n{}\n~~~", "```\n{}",
-    "~~~\n```\n{}\n~~~", "````\n```\n{}\n````"))
+def describe(changes=None):
+    """PR 본문. GitHub이 변환한 HTML로 쓰고 가짜 GitHub은 그대로 돌려준다. 값이 None인 항목은 제목째 뺀다."""
+    sections = {**{name: f"<p>{text}</p>" for name, text in SECTIONS.items()}, **(changes or {})}
+    return "\n".join(f"<h2>{name}</h2>\n{text}" for name, text in sections.items() if text is not None)
 
 
 def finding(severity="blocking", **changes):
@@ -296,6 +291,13 @@ class VerdictTest(unittest.TestCase):
                 lines = [line for line in text.splitlines() if line]
                 self.assertEqual([review.MARKER, f"## 검증 결과: {title}"], lines[:2])
                 self.assertEqual(f"기준 커밋 abcdef1 · Codex · {'수동' if manual else '자동'} 머지 대상", lines[2].replace("`", ""))
+
+    def test_every_kind_of_change_needs_a_manual_merge(self):
+        for kind in KINDS:
+            for name in review.NAMES:
+                with self.subTest(kind, name=name):
+                    results = reviews(**{name: result(changes=[change(kind)])})
+                    self.assertIs(True, review.render(results, "abcdef1", "r", [ORDINARY], None)[1])
 
     def test_path_rule_is_shared_with_the_merge_step(self):
         with mock.patch.object(merge, "AUTO", re.compile("^odd/")):
@@ -806,7 +808,7 @@ class RecordingTest(unittest.TestCase):
     """댓글과 상태가 어떤 순서로 기록되는지 외부 명령을 대체해 확인한다."""
 
     def execute(self, results, heads=("abc", "abc"), bodies=None, comment_fails=False, later=None, repository=None,
-                previous=None):
+                previous=None, render_fails=False):
         """repository: Git 명령을 실제로 실행할 폴더. 없으면 바뀐 파일이 없는 것처럼 답한다. previous: 이미 있는 검증 댓글."""
         self.events, heads, bodies = [], list(heads), list(bodies or [describe()] * 2)
         self.inspect, real = mock.Mock(return_value=results), review.run
@@ -823,6 +825,11 @@ class RecordingTest(unittest.TestCase):
                 change = later or {} if len(heads) == 1 else {}
                 return json.dumps({**PR, **change, "title": "t", "body": bodies.pop(0), "headRefOid": heads.pop(0),
                                    "url": "https://example.test/o/r/pull/7"})
+            elif "markdown" in args:
+                if render_fails:
+                    raise review.Stop("변환 실패")
+                self.assertEqual("gh api", " ".join(args[:2]))
+                return json.loads(kwargs["input"])["text"]
             elif "--input" in args:
                 if comment_fails:
                     raise review.Stop("댓글 실패")
@@ -862,6 +869,7 @@ class RecordingTest(unittest.TestCase):
     def test_findings_in_the_existing_comment_survive_an_incomplete_review(self):
         self.assertEqual(2, self.execute(reviews(tests=None), previous=comment(reviews(tests=result(finding(title="남은 지적"))))))
         self.assertIn("남은 지적", self.comment)
+        self.assertIn("남은 지적", self.inspect.call_args[0][2], "검증자에게 직전 결과를 넘기지 않음")
 
     def test_changed_files_include_the_old_name_of_a_moved_file(self):
         moved, korean = PROTECTED, "src/test/java/com/covia/api/화상Test.java"
@@ -908,41 +916,37 @@ class RecordingTest(unittest.TestCase):
         self.assertEqual(set(missing), {name for name in SECTIONS if name in str(stopped.exception)})
 
     def test_incomplete_description_is_refused_before_the_review(self):
-        template = TEMPLATE.read_text(encoding="utf-8")
-        for body in (None, "", template, template.replace("\n", "\r\n")):
-            self.assert_refused(body, *SECTIONS)
-        for newline in ("\n", "\r\n"):
-            self.assert_refused(describe({"개발 AI가 정한 것": None, "확인한 것": "<!-- 테스트\n## 결과 -->"}, newline),
-                                "개발 AI가 정한 것", "확인한 것")
-        self.assert_refused(describe().replace("## 변경 사항", "### 변경 사항"), "변경 사항")
-        self.assert_refused(describe({"되돌리는 방법": "```\n## 확인한 것\n통과\n```", "확인한 것": None}), "확인한 것")
-        for empty in ("```\n```", "~~~text\n\n  \n~~~", "<details>\n<summary></summary>\n\n</details>", "---", "-"):
-            with self.subTest(empty):
-                self.assert_refused(describe({"확인한 것": empty}), "확인한 것")
-        for body in HIDDEN:
+        template = "\n\n".join(f"<h2>{name}</h2>" for name in re.findall("^## (.+)$", TEMPLATE.read_text(encoding="utf-8"), re.M))
+        for body in (None, "", template, f"<details>\n<summary>예시</summary>\n{describe()}\n</details>"):
             with self.subTest(body):
                 self.assert_refused(body, *SECTIONS)
-                self.assert_refused(body.replace("\n", "\r\n"), *SECTIONS)
+        self.assert_refused(describe({"개발 AI가 정한 것": None, "확인한 것": ""}), "개발 AI가 정한 것", "확인한 것")
+        self.assert_refused(describe().replace("<h2>변경 사항</h2>", "<h3>변경 사항</h3>"), "변경 사항")
+        # 코드 블록 안의 제목은 글자다.
+        self.assert_refused(describe({"되돌리는 방법": '<pre class="notranslate">## <span>확인한 것</span>\n통과</pre>', "확인한 것": None}),
+                            "확인한 것")
+        for empty in ("<ol>\n<li></li>\n<li></li>\n</ol>", "<br>\n<p></p>", "<p>\u00a0&nbsp;</p>", "<hr>", "<pre><code>\n</code></pre>",
+                      "<h3>테스트</h3>", "<h1>다른 제목</h1>\n<p>글</p>", "<details>\n<summary>Details</summary>\n\n</details>"):
+            with self.subTest(empty):
+                self.assert_refused(describe({"확인한 것": empty}), "확인한 것")
 
     def test_complete_description_is_reviewed(self):
-        filled = re.sub("^## .+$", r"\g<0>\n\n없음", TEMPLATE.read_text(encoding="utf-8"), flags=re.M)
-        reordered = "\n\n".join(f"## {name}\n{text}" for name, text in [("배경", ""), *reversed(SECTIONS.items())])
-        # 닫힌 뒤의 제목은 다시 항목이다.
-        after = [f"{closed}\n\n{describe()}" for closed in (
-            "<details>\n\n접은 글\n\n</details>", "<details><summary>한 줄</summary>접은 글</details>", "```\n## 코드\n```", "~~~\n```\n~~~")]
-        # 접힌 영역과 코드 블록도 항목 안에 있으면 내용이다.
-        inside = [describe({"확인한 것": text}) for text in (
-            "<details>\n<summary>로그</summary>\n\n통과\n\n</details>", "```\n## 통과\n```", "~~~\n통과\n~~~")]
-        # 태그나 주석을 인라인 코드로 설명한 문장은 뒤의 항목을 숨기지 않는다.
-        quoted = [describe({"변경 사항": text}) for text in (
-            "`<details>`를 없앤다.", "`<!--`로 시작한다.", "``a ` <details>``와 `</details>`", "`<details>`", "``` <details> ```")]
-        for body in (filled, filled.replace("\n", "\r\n"), reordered, *after, *inside, *quoted):
+        linked = re.sub("<h2>(.+)</h2>", r'<div class="markdown-heading"><h2 class="heading-element">\1</h2>'
+                                         r'<a class="anchor" href="#x"><svg><path></path></svg></a></div>', describe())
+        reordered = "<p>머리말</p>" + "".join(f"<h2>{name}</h2><p>{text}</p>" for name, text in [("배경", ""), *reversed(SECTIONS.items())])
+        after = f"<details>\n<summary>접음</summary>\n<details><summary>안</summary></details>\n<h2>요약</h2>\n</details>\n{describe()}"
+        written = [describe({"확인한 것": text}) for text in (
+            '<ul>\n<li>\n<div class="highlight"><pre class="notranslate">./gradlew <span>test</span></pre></div>\n</li>\n</ul>',
+            "<details>\n<summary>로그</summary>\n<p>통과</p>\n</details>", "<h3>테스트</h3>\n<table><tr><td>64</td></tr></table>",
+            '<p><code class="notranslate">&lt;details&gt;</code></p>', '<p><a href="x"><img src="x" alt=""></a></p>')]
+        for body in (describe(), linked, reordered, after, *written,
+                     describe().replace("개발 AI가 정한 것", "개발 <code>AI</code>가 정한 것")):
             with self.subTest(body):
                 self.assertEqual(0, self.execute(reviews(), bodies=[body, body]))
 
     def test_interrupted_review_never_records_success(self):
         for options in ({"later": {"isDraft": True}}, {"later": {"baseRefName": "dev"}}, {"heads": ("abc", "new")},
-                        {"bodies": (describe(), describe() + "수정")}, {"comment_fails": True}):
+                        {"bodies": (describe(), describe() + "수정")}, {"comment_fails": True}, {"render_fails": True}):
             with self.assertRaises(review.Stop):
                 self.execute(reviews(), **options)
             self.assertEqual(["pending", "error"], self.events)
