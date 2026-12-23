@@ -8,15 +8,14 @@ import ch.qos.logback.core.read.ListAppender;
 import com.covia.api.studysession.repository.LiveDisconnectTasks;
 import com.covia.api.studysession.repository.LiveDisconnectTasks.Task;
 import com.covia.api.studysession.repository.SessionSeatRepository;
-import com.covia.api.studysession.repository.SessionSeatRepository.Reservation;
 import com.covia.api.studysession.repository.StudySessionRepository;
 import com.covia.api.studysession.service.LiveRoomClient.Connection;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.CannotAcquireLockException;
 
@@ -25,11 +24,11 @@ import java.net.ConnectException;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -41,9 +40,9 @@ class LiveDisconnectServiceTest {
     private static final long USER = 4111;
     private static final long OTHER_SESSION = 7304;
     private static final long OTHER_USER = 4112;
-    private static final UUID RESERVATION = UUID.randomUUID();
-    private static final String SID = "PA_CYMyxsdk7oaa";
-    private static final String OTHER_SID = "PA_9mQw3TzXbR2e";
+    private static final Connection CONNECTION = new Connection(USER, UUID.randomUUID());
+    private static final Connection SECOND_CONNECTION = new Connection(USER, UUID.randomUUID());
+    private static final Connection OTHER_CONNECTION = new Connection(OTHER_USER, UUID.randomUUID());
     private static final Task MEMBER_TASK = new Task(1, SESSION, USER);
     private static final Task ROOM_TASK = new Task(2, SESSION, null);
     private static final Task OTHER_MEMBER_TASK = new Task(3, OTHER_SESSION, OTHER_USER);
@@ -60,51 +59,43 @@ class LiveDisconnectServiceTest {
         when(rooms.isConfigured()).thenReturn(true);
     }
 
-    /** 작업이 밀린 사이 다시 입장한 회원의 연결이다. */
+    /** 다시 입장했거나 기기를 바꾼 회원은 옛 연결과 현재 연결이 함께 남아 있을 수 있다. */
     @Test
-    void connectionOfTheCurrentSeatIsKept() {
+    void everyConnectionOfTheMemberExceptTheCurrentSeatsIsRemoved() {
+        var current = new Connection(USER, UUID.randomUUID());
         due(MEMBER_TASK);
-        seated(RESERVATION);
-        connected(RESERVATION.toString());
+        seated(current.reservationId());
+        connected(CONNECTION, OTHER_CONNECTION, current, SECOND_CONNECTION);
 
         service.processDue();
 
-        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
+        assertThat(removals()).containsExactlyInAnyOrder(CONNECTION, SECOND_CONNECTION);
         verify(tasks).complete(MEMBER_TASK.id());
     }
 
-    static Stream<Arguments> connectionsWithoutASeat() {
-        return Stream.of(
-                Arguments.of("자리 없음", null, RESERVATION.toString()),
-                Arguments.of("다른 예약으로 바뀜", UUID.randomUUID(), RESERVATION.toString()),
-                Arguments.of("예약 ID가 아닌 metadata", RESERVATION, "R5"),
-                Arguments.of("빈 metadata", RESERVATION, ""),
-                Arguments.of("자리도 예약 ID도 없음", null, "R5"));
-    }
-
-    @ParameterizedTest(name = "{0}")
-    @MethodSource("connectionsWithoutASeat")
-    void connectionThatDoesNotBelongToTheCurrentSeatIsRemoved(String description, UUID seat, String metadata) {
+    @Test
+    void everyConnectionOfAMemberWithoutASeatIsRemoved() {
         due(MEMBER_TASK);
-        seated(seat);
-        connected(metadata);
+        seated(null);
+        connected(CONNECTION, OTHER_CONNECTION, SECOND_CONNECTION);
 
         service.processDue();
 
-        verify(rooms).disconnect(SESSION, USER, SID);
+        assertThat(removals()).containsExactlyInAnyOrder(CONNECTION, SECOND_CONNECTION);
         verify(tasks).complete(MEMBER_TASK.id());
     }
 
-    /** 새 예약으로 접속하는 중이다. 확인과 제거 사이에 접속하면 새 연결이 끊길 수 있어 나중에 다시 확인한다. */
-    @Test
-    void oldConnectionIsCheckedAgainLaterWhileTheMemberIsConnectingWithANewReservation() {
+    /** 앞의 제거가 실패하든 뒤의 제거가 실패하든 작업을 완료하면 연결이 남는다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void taskRemainsIfAnyOfTheConnectionsCannotBeRemoved(boolean first) {
         due(MEMBER_TASK);
-        when(seats.findReservation(SESSION, USER)).thenReturn(Optional.of(new Reservation(UUID.randomUUID(), true)));
-        connected(RESERVATION.toString());
+        seated(null);
+        connected(CONNECTION, SECOND_CONNECTION);
+        doThrow(new IllegalStateException("요청 실패")).when(rooms).remove(SESSION, first ? CONNECTION : SECOND_CONNECTION);
 
         service.processDue();
 
-        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
         verify(tasks, never()).complete(MEMBER_TASK.id());
         verify(tasks).retryLater(MEMBER_TASK.id());
     }
@@ -112,11 +103,11 @@ class LiveDisconnectServiceTest {
     @Test
     void memberWhoIsNotConnectedNeedsNoRemoval() {
         due(MEMBER_TASK);
-        when(rooms.findConnection(SESSION, USER)).thenReturn(Optional.empty());
+        connected(OTHER_CONNECTION);
 
         service.processDue();
 
-        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
+        assertThat(removals()).isEmpty();
         verify(tasks).complete(MEMBER_TASK.id());
     }
 
@@ -139,9 +130,8 @@ class LiveDisconnectServiceTest {
         var failed = failure == Failure.ROOM_DELETION ? ROOM_TASK : MEMBER_TASK;
         due(failed, OTHER_MEMBER_TASK, OTHER_ROOM_TASK);
         seated(null);
-        connected(RESERVATION.toString());
-        when(rooms.findConnection(OTHER_SESSION, OTHER_USER))
-                .thenReturn(Optional.of(new Connection(OTHER_SID, UUID.randomUUID().toString())));
+        connected(CONNECTION);
+        when(rooms.listConnections(OTHER_SESSION)).thenReturn(List.of(OTHER_CONNECTION));
         fail(failure);
         doThrow(new CannotAcquireLockException("DB 오류")).when(tasks).retryLater(failed.id());
 
@@ -149,7 +139,7 @@ class LiveDisconnectServiceTest {
 
         verify(tasks).retryLater(failed.id());
         verify(tasks, never()).complete(failed.id());
-        verify(rooms).disconnect(OTHER_SESSION, OTHER_USER, OTHER_SID);
+        verify(rooms).remove(OTHER_SESSION, OTHER_CONNECTION);
         verify(rooms).deleteRoom(OTHER_SESSION);
         for (var other : List.of(OTHER_MEMBER_TASK, OTHER_ROOM_TASK)) {
             verify(tasks).complete(other.id());
@@ -172,7 +162,7 @@ class LiveDisconnectServiceTest {
     @Test
     void failureIsLoggedWithTheSessionTheMemberAndTheCause() {
         due(MEMBER_TASK);
-        when(rooms.findConnection(SESSION, USER)).thenThrow(
+        when(rooms.listConnections(SESSION)).thenThrow(
                 new UncheckedIOException("LiveKit 요청 실패", new ConnectException("Connection refused")));
         var logger = (Logger) LoggerFactory.getLogger(LiveDisconnectService.class);
         var logs = new ListAppender<ILoggingEvent>();
@@ -199,7 +189,7 @@ class LiveDisconnectServiceTest {
 
         service.processDue();
 
-        verify(rooms, never()).findConnection(anyLong(), anyLong());
+        verify(rooms, never()).listConnections(anyLong());
         verify(rooms, never()).deleteRoom(anyLong());
         verify(tasks, never()).complete(anyLong());
         verify(tasks, never()).retryLater(anyLong());
@@ -210,20 +200,26 @@ class LiveDisconnectServiceTest {
     }
 
     private void seated(UUID reservationId) {
-        when(seats.findReservation(SESSION, USER))
-                .thenReturn(Optional.ofNullable(reservationId).map(id -> new Reservation(id, false)));
+        when(seats.findReservation(SESSION, USER)).thenReturn(Optional.ofNullable(reservationId));
     }
 
-    private void connected(String metadata) {
-        when(rooms.findConnection(SESSION, USER)).thenReturn(Optional.of(new Connection(SID, metadata)));
+    private void connected(Connection... connections) {
+        when(rooms.listConnections(SESSION)).thenReturn(List.of(connections));
+    }
+
+    /** 이 회차에서 제거를 요청한 연결. */
+    private List<Connection> removals() {
+        var removed = ArgumentCaptor.forClass(Connection.class);
+        verify(rooms, atLeast(0)).remove(eq(SESSION), removed.capture());
+        return removed.getAllValues();
     }
 
     private void fail(Failure failure) {
         var error = new IllegalStateException("요청 실패");
         switch (failure) {
-            case LOOKUP -> when(rooms.findConnection(SESSION, USER)).thenThrow(error);
+            case LOOKUP -> when(rooms.listConnections(SESSION)).thenThrow(error);
             case SEAT -> when(seats.findReservation(SESSION, USER)).thenThrow(new CannotAcquireLockException("DB 오류"));
-            case REMOVAL -> doThrow(error).when(rooms).disconnect(SESSION, USER, SID);
+            case REMOVAL -> doThrow(error).when(rooms).remove(SESSION, CONNECTION);
             case ROOM_DELETION -> doThrow(error).when(rooms).deleteRoom(SESSION);
         }
     }

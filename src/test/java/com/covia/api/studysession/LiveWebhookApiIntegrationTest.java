@@ -10,6 +10,7 @@ import com.covia.api.studysession.dto.SessionJoinIn;
 import com.covia.api.studysession.dto.SessionJoinOut;
 import com.covia.api.studysession.dto.SessionSeatDecision;
 import com.covia.api.studysession.error.SessionErrorCode;
+import com.covia.api.studysession.service.LiveDisconnectService;
 import com.covia.api.studysession.service.LiveJoinService;
 import com.covia.api.studysession.service.LiveRoomClient;
 import com.covia.api.studysession.service.SessionLiveEntryService;
@@ -37,6 +38,7 @@ import org.springframework.web.context.WebApplicationContext;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -44,6 +46,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -51,12 +54,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
@@ -86,6 +92,7 @@ class LiveWebhookApiIntegrationTest {
     @Autowired SessionService sessions;
     @Autowired LiveJoinService liveJoin;
     @Autowired SessionLiveEntryService liveEntry;
+    @Autowired LiveDisconnectService disconnects;
     @Autowired UserRegistration registration;
     @Autowired WebApplicationContext web;
     @MockitoBean LiveRoomClient rooms;
@@ -98,17 +105,22 @@ class LiveWebhookApiIntegrationTest {
 
     /** 발급된 참가 토큰으로 맺은 연결. 다시 접속하면 sid가 달라지고 접속 시각이 커진다. */
     private record Connection(long userId, UUID reservationId, String token, String room, String identity,
-                              String metadata, String sid, long joinedAtMs) {
+                              String sid, long joinedAtMs) {
         private static final AtomicLong CLOCK = new AtomicLong(1_797_987_854_195L);
 
-        Connection(long userId, UUID reservationId, String token, String room, String identity, String metadata) {
+        Connection(long userId, UUID reservationId, String token, String room, String identity) {
             // 같은 초에 다시 접속해도 구분되도록 1ms씩만 늘린다.
-            this(userId, reservationId, token, room, identity, metadata,
+            this(userId, reservationId, token, room, identity,
                     "PA_" + UUID.randomUUID(), CLOCK.incrementAndGet());
         }
 
         Connection reconnected() {
-            return new Connection(userId, reservationId, token, room, identity, metadata);
+            return new Connection(userId, reservationId, token, room, identity);
+        }
+
+        /** 서버가 연결을 제거할 때 가리키는 대상. */
+        LiveRoomClient.Connection target() {
+            return new LiveRoomClient.Connection(userId, reservationId);
         }
     }
 
@@ -180,7 +192,7 @@ class LiveWebhookApiIntegrationTest {
         var expired = seatOf(member);
         var late = lost.reconnected();
         accepts(event("participant_joined", late, null));
-        verify(rooms).disconnect(session, member, late.sid());
+        verify(rooms).disconnect(session, late.target(), late.sid());
         assertThat(seatOf(member)).isEqualTo(expired);
 
         assertConfirmed(connect(waiting));
@@ -202,7 +214,7 @@ class LiveWebhookApiIntegrationTest {
         var returned = connection.reconnected();
         accepts(event("participant_joined", returned, null));
 
-        verify(rooms).disconnect(session, member, returned.sid());
+        verify(rooms).disconnect(session, returned.target(), returned.sid());
         assertConfirmed(next);
     }
 
@@ -215,16 +227,47 @@ class LiveWebhookApiIntegrationTest {
 
         accepts(event("participant_left", old, "CONNECTION_TIMEOUT"));
         accepts(event("participant_joined", returned, null));
-        verify(rooms).disconnect(session, member, returned.sid());
+        verify(rooms).disconnect(session, returned.target(), returned.sid());
         accepts(event("participant_left", returned, "PARTICIPANT_REMOVED"));
         assertThat(seatOf(member)).isEqualTo(pending);
 
         accepts(event("participant_joined", current, null));
-        accepts(event("participant_left", old, "CONNECTION_TIMEOUT"));
-        accepts(event("participant_left", old, "PARTICIPANT_REMOVED"));
+        var returnedAgain = old.reconnected();
+        accepts(event("participant_joined", returnedAgain, null));
+        verify(rooms).disconnect(session, old.target(), returnedAgain.sid());
+        verifyNoMoreInteractions(rooms);
+        accepts(event("participant_left", returnedAgain, "CONNECTION_TIMEOUT"));
+        accepts(event("participant_left", returnedAgain, "PARTICIPANT_REMOVED"));
         assertThat(liveEntry.holdReservation(
                 member, session, old.reservationId(), old.joinedAtMs())).isFalse();
         assertConfirmed(current);
+    }
+
+    /** 나가면서 남긴 작업이 옛 연결만 보고 제거를 요청하는 사이, 회원이 새 예약으로 접속한다. */
+    @Test
+    void rejoiningBeforeTheOldConnectionIsRemovedKeepsTheNewConnectionAndSeat() throws Exception {
+        var old = connect(member);
+        var room = new HashMap<>(Map.of(old.target(), old));
+        liveEntry.leave(member, study, session, old.reservationId());
+        when(rooms.isConfigured()).thenReturn(true);
+        when(rooms.listConnections(session)).thenAnswer(call -> List.copyOf(room.keySet()));
+        var rejoined = new AtomicReference<Connection>();
+        doAnswer(call -> {
+            var current = connect(member);
+            rejoined.set(current);
+            room.put(current.target(), current);
+            // LiveKit은 요청이 가리키는 연결을 내보내고 종료 알림을 보낸다.
+            var removed = room.remove(call.<LiveRoomClient.Connection>getArgument(1));
+            accepts(event("participant_left", removed, "PARTICIPANT_REMOVED"));
+            return null;
+        }).when(rooms).remove(eq(session), any());
+
+        disconnects.processDue();
+
+        assertThat(room).containsOnlyKeys(rejoined.get().target());
+        assertConfirmed(rejoined.get());
+        assertThat(db.queryForObject("select count(*) from live_disconnect_tasks where session_id=?",
+                Integer.class, session)).isZero();
     }
 
     @Test
@@ -263,7 +306,7 @@ class LiveWebhookApiIntegrationTest {
         accepts(event("participant_connection_aborted", ended, "JOIN_FAILURE"));
         accepts(event("participant_joined", ended, null));
 
-        verify(rooms).disconnect(session, member, ended.sid());
+        verify(rooms).disconnect(session, ended.target(), ended.sid());
         assertThat(seatOf(member)).containsEntry("expires_at", expiresAt)
                 .containsEntry("connection_joined_at_ms", ended.joinedAtMs());
 
@@ -281,7 +324,7 @@ class LiveWebhookApiIntegrationTest {
         accepts(event("participant_joined", ended, null));
 
         assertThat(seatOf(member)).isEqualTo(held);
-        verify(rooms).disconnect(session, member, ended.sid());
+        verify(rooms).disconnect(session, ended.target(), ended.sid());
     }
 
     @Test
@@ -298,7 +341,7 @@ class LiveWebhookApiIntegrationTest {
         verifyNoInteractions(rooms);
         accepts(event("participant_joined", older, null));
         assertConfirmed(newer);
-        verify(rooms).disconnect(session, member, older.sid());
+        verify(rooms).disconnect(session, older.target(), older.sid());
 
         // 새 연결까지 끊겨 보류 중일 때도 옛 연결의 알림은 자리를 확정하거나 비우지 않는다.
         accepts(event("participant_left", newer, "CONNECTION_TIMEOUT"));
@@ -361,7 +404,7 @@ class LiveWebhookApiIntegrationTest {
 
         accepts(event("participant_joined", connection, null));
 
-        verify(rooms).disconnect(session, member, connection.sid());
+        verify(rooms).disconnect(session, connection.target(), connection.sid());
     }
 
     @Test
@@ -369,13 +412,13 @@ class LiveWebhookApiIntegrationTest {
         var connection = connect(member).reconnected();
         liveEntry.releaseReservation(member, session, connection.reservationId(), connection.joinedAtMs());
         var joined = event("participant_joined", connection, null);
-        doThrow(new IllegalStateException("LiveKit 요청 실패")).when(rooms).disconnect(anyLong(), anyLong(), any());
+        doThrow(new IllegalStateException("LiveKit 요청 실패")).when(rooms).disconnect(anyLong(), any(), any());
 
         rejects(send(joined, sign(joined)), CommonErrorCode.INTERNAL_ERROR);
 
-        doNothing().when(rooms).disconnect(anyLong(), anyLong(), any());
+        doNothing().when(rooms).disconnect(anyLong(), any(), any());
         accepts(joined);
-        verify(rooms, times(2)).disconnect(session, member, connection.sid());
+        verify(rooms, times(2)).disconnect(session, connection.target(), connection.sid());
     }
 
     @Test
@@ -386,7 +429,7 @@ class LiveWebhookApiIntegrationTest {
         doAnswer(call -> {
             inTransaction.set(TransactionSynchronizationManager.isActualTransactionActive());
             return null;
-        }).when(rooms).disconnect(anyLong(), anyLong(), any());
+        }).when(rooms).disconnect(anyLong(), any(), any());
 
         accepts(event("participant_joined", connection, null));
 
@@ -475,14 +518,13 @@ class LiveWebhookApiIntegrationTest {
         return id;
     }
 
-    /** 자리를 예약하고 토큰을 받는다. 연결의 방·identity·metadata는 발급된 토큰의 값이다. */
+    /** 자리를 예약하고 토큰을 받는다. 연결의 방과 identity는 발급된 토큰의 값이다. */
     private Connection enter(long userId, UUID device, UUID confirmedReservationId) throws Exception {
         var out = liveJoin.join(userId, study, session, new SessionJoinIn(device, false, confirmedReservationId));
         assertThat(out.status()).isEqualTo(SessionJoinOut.Status.READY);
         var claims = LiveTokenVerifier.verify(out.participantToken(), SECRET);
         return new Connection(userId, out.reservationId(), out.participantToken(),
-                (String) ((Map<?, ?>) claims.get("video")).get("room"), (String) claims.get("sub"),
-                (String) claims.get("metadata"));
+                (String) ((Map<?, ?>) claims.get("video")).get("room"), (String) claims.get("sub"));
     }
 
     private Connection enter(long userId) throws Exception {
@@ -543,14 +585,14 @@ class LiveWebhookApiIntegrationTest {
 
     private void assertDisconnectedAndSeatReleased(Connection connection) throws Exception {
         accepts(event("participant_joined", connection, null));
-        verify(rooms).disconnect(session, connection.userId(), connection.sid());
+        verify(rooms).disconnect(session, connection.target(), connection.sid());
         accepts(event("participant_left", connection, "PARTICIPANT_REMOVED"));
         assertThat(hasSeat(connection.userId())).isFalse();
     }
 
     private static String event(String event, Connection connection, String reason) {
         return LiveWebhook.participantEvent(event, connection.room(), connection.identity(), connection.sid(),
-                connection.joinedAtMs(), connection.metadata(), reason);
+                connection.joinedAtMs(), reason);
     }
 
     private static String sign(String body) throws Exception {

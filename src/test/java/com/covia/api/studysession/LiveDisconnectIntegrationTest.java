@@ -1,6 +1,8 @@
 package com.covia.api.studysession;
 
+import com.covia.api.auth.dto.WithdrawalIn;
 import com.covia.api.auth.security.LoginUserDetails;
+import com.covia.api.auth.service.WithdrawalService;
 import com.covia.api.global.error.CommonErrorCode;
 import com.covia.api.global.error.ErrorCode;
 import com.covia.api.study.api.StudyLiveAccess;
@@ -22,6 +24,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -46,7 +49,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -59,6 +61,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
@@ -75,8 +79,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest(properties = {"app.study-session.start-enabled=true", "app.study.lifecycle-enabled=true"})
 @MockitoBean(types = TaskScheduler.class)
 class LiveDisconnectIntegrationTest {
+    private static final String PASSWORD = "fixture";
     private static final long JOINED_AT_MS = 1_797_987_854_195L;
-    private static final String SID = "PA_CYMyxsdk7oaa";
     /** 작업 목록에서 회원이 없는 방 삭제 작업. */
     private static final String ROOM = "room";
 
@@ -88,6 +92,7 @@ class LiveDisconnectIntegrationTest {
     @Autowired StudyLiveAccess liveAccess;
     @Autowired LiveDisconnectService disconnects;
     @Autowired LiveDisconnectTasks tasks;
+    @Autowired WithdrawalService withdrawal;
     @Autowired UserRegistration registration;
     @Autowired WebApplicationContext web;
     @MockitoBean LiveRoomClient rooms;
@@ -113,6 +118,7 @@ class LiveDisconnectIntegrationTest {
     void clean() {
         db.update("delete from studies where created_by_user_id=?", leader);
         for (long id : accounts) {
+            db.update("delete from withdrawal_session_cleanup where user_id=?", id);
             db.update("delete from auth_identities where user_id=?", id);
             db.update("delete from users where id=?", id);
         }
@@ -147,6 +153,30 @@ class LiveDisconnectIntegrationTest {
         studies.leave(member, study);
         assertThat(tasksOf(session)).containsExactly(another);
         assertThat(tasksOf(preparing)).isEmpty();
+    }
+
+    @Test
+    void withdrawingRequestsDisconnectInEveryLiveSessionOfTheStudiesStillJoinedEvenWithoutASeat() {
+        long otherStudy = createStudy();
+        addToStudy(otherStudy, member);
+        long otherSession = startSession(otherStudy);
+        long endedStudy = createStudy();
+        addToStudy(endedStudy, member);
+        long ended = startSession(endedStudy);
+        sessions.end(leader, endedStudy, ended);
+        long preparing = createSession(endedStudy);
+        long leftStudy = createStudy();
+        addToStudy(leftStudy, member);
+        studies.leave(member, leftStudy);
+        long startedAfterLeaving = startSession(leftStudy);
+
+        withdrawal.withdraw(member, new WithdrawalIn(PASSWORD));
+
+        assertThat(tasksOf(session)).containsExactly(member);
+        assertThat(tasksOf(otherSession)).containsExactly(member);
+        assertThat(tasksOf(ended)).as("끝난 회차").isEmpty();
+        assertThat(tasksOf(preparing)).as("시작하지 않은 회차").isEmpty();
+        assertThat(tasksOf(startedAfterLeaving)).as("이미 나간 스터디").isEmpty();
     }
 
     /** 화상을 쓰지 않는 환경에서 처리되지 않을 작업이 쌓이지 않게 한다. */
@@ -256,51 +286,41 @@ class LiveDisconnectIntegrationTest {
         assertThat(tasksOf(session)).isEmpty();
     }
 
-    /** 접속하는 중에 끊으면 확인과 제거 사이에 들어온 새 기기의 연결이 끊길 수 있다. */
-    @Test
-    void confirmedSwitchKeepsTheOldDeviceUntilTheNewReservationExpires() {
+    /** 새 기기가 접속했는지와 관계없이 옛 기기만 바로 끊는다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void confirmedSwitchDisconnectsOnlyTheOldDeviceAtOnce(boolean newDeviceConnected) {
         var old = connect(member, study, session);
         assertThat(liveEntry.join(member, study, session, false, UUID.randomUUID(), null))
                 .isEqualTo(new SessionSeatDecision.SwitchRequired(old));
         assertThat(tasksOf(session)).as("전환을 확인하기 전").isEmpty();
 
         var current = switchDevice(member, study, session, old);
-        connected(old);
+        var connections = new ArrayList<>(List.of(connection(member, old)));
+        if (newDeviceConnected) {
+            assertThat(liveEntry.confirmReservation(member, study, session, current, JOINED_AT_MS + 1)).isTrue();
+            connections.add(connection(member, current));
+        }
+        when(rooms.listConnections(session)).thenReturn(connections);
         disconnects.processDue();
-        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
-        assertThat(tasksOf(session)).containsExactly(member);
 
-        passTwoMinutes();
-        disconnects.processDue();
-        verify(rooms).disconnect(session, member, SID);
+        assertThat(removals()).containsExactly(connection(member, old));
         assertThat(seatsOf(session)).isEqualTo(Map.of(member, current));
         assertThat(tasksOf(session)).isEmpty();
     }
 
+    /** 참가 알림이 늦으면 접속한 뒤에도 예약이 만료된 것으로 보일 수 있다. */
     @Test
-    void switchingAgainDoesNotCutTheSecondDeviceWhileTheThirdIsConnecting() {
-        var second = switchDevice(member, study, session, connect(member, study, session));
-        assertThat(liveEntry.confirmReservation(member, study, session, second, JOINED_AT_MS + 1)).isTrue();
-        passTwoMinutes();
-        switchDevice(member, study, session, second);
-        connected(second);
+    void connectionOfTheCurrentSeatIsKeptEvenIfItsReservationExpired() {
+        var current = reserve(member, study, session);
+        db.update("update session_entry_seats set expires_at=utc_timestamp(6) - interval 1 minute where session_id=? and user_id=?",
+                session, member);
+        tasks.enqueueMember(session, member);
+        when(rooms.listConnections(session)).thenReturn(List.of(connection(member, current)));
 
         disconnects.processDue();
 
-        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
-        assertThat(tasksOf(session)).containsExactly(member, member);
-    }
-
-    @Test
-    void newDeviceThatConnectedAfterTheSwitchIsKept() {
-        var current = switchDevice(member, study, session, connect(member, study, session));
-        assertThat(liveEntry.confirmReservation(member, study, session, current, JOINED_AT_MS + 1)).isTrue();
-        connected(current);
-
-        disconnects.processDue();
-
-        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
-        assertThat(seatsOf(session)).isEqualTo(Map.of(member, current));
+        assertThat(removals()).isEmpty();
         assertThat(tasksOf(session)).isEmpty();
     }
 
@@ -359,21 +379,22 @@ class LiveDisconnectIntegrationTest {
         studies.leave(member, study);
         sessions.end(leader, study, session);
 
-        verify(rooms, never()).findConnection(anyLong(), anyLong());
-        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
+        verify(rooms, never()).listConnections(anyLong());
+        verify(rooms, never()).disconnect(anyLong(), any(), any());
         verify(rooms, never()).deleteRoom(anyLong());
+        assertThat(removals()).isEmpty();
     }
 
     /** 조회하는 사이 회원이 다시 입장했다. 조회 전에 읽은 자리로 판단하면 새 연결을 끊는다. */
     @Test
     void connectionOfASeatTakenDuringTheLookupIsKept() {
         tasks.enqueueMember(session, member);
-        when(rooms.findConnection(session, member)).thenAnswer(call ->
-                Optional.of(new LiveRoomClient.Connection(SID, connect(member, study, session).toString())));
+        when(rooms.listConnections(session)).thenAnswer(call -> List.of(connection(member, connect(member, study, session))));
 
         disconnects.processDue();
 
-        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
+        assertThat(removals()).isEmpty();
+        assertThat(seatsOf(session)).containsOnlyKeys(member);
         assertThat(tasksOf(session)).isEmpty();
     }
 
@@ -381,9 +402,9 @@ class LiveDisconnectIntegrationTest {
     void taskRequestedWhileTheSameMemberIsProcessedRemains() {
         tasks.enqueueMember(session, member);
         long first = taskIds(session).getFirst();
-        when(rooms.findConnection(session, member)).thenAnswer(call -> {
+        when(rooms.listConnections(session)).thenAnswer(call -> {
             tasks.enqueueMember(session, member);
-            return Optional.empty();
+            return List.of();
         });
 
         disconnects.processDue();
@@ -398,9 +419,9 @@ class LiveDisconnectIntegrationTest {
         var slowIsWaiting = new CountDownLatch(1);
         var releaseSlow = new CountDownLatch(1);
         var lookups = new AtomicInteger();
-        when(rooms.findConnection(session, member)).thenAnswer(call -> {
+        when(rooms.listConnections(session)).thenAnswer(call -> {
             if (lookups.incrementAndGet() > 1) {
-                return Optional.empty();
+                return List.of();
             }
             slowIsWaiting.countDown();
             assertThat(releaseSlow.await(10, TimeUnit.SECONDS)).isTrue();
@@ -434,11 +455,11 @@ class LiveDisconnectIntegrationTest {
         tasks.enqueueMember(session, leader);
         tasks.enqueueRoom(session);
         var holding = new ArrayList<Boolean>();
-        when(rooms.findConnection(session, leader)).thenAnswer(call -> {
+        when(rooms.listConnections(session)).thenAnswer(call -> {
             holding.add(holdsConnection());
-            return Optional.of(new LiveRoomClient.Connection(SID, ""));
+            return List.of(connection(leader, UUID.randomUUID()));
         });
-        doAnswer(call -> holding.add(holdsConnection())).when(rooms).disconnect(session, leader, SID);
+        doAnswer(call -> holding.add(holdsConnection())).when(rooms).remove(eq(session), any());
         doAnswer(call -> holding.add(holdsConnection())).when(rooms).deleteRoom(session);
 
         disconnects.processDue();
@@ -533,16 +554,15 @@ class LiveDisconnectIntegrationTest {
         assertThat(seatsOf(second)).isEmpty();
     }
 
-    private void connected(UUID reservationId) {
-        when(rooms.findConnection(session, member))
-                .thenReturn(Optional.of(new LiveRoomClient.Connection(SID, reservationId.toString())));
+    private static LiveRoomClient.Connection connection(long userId, UUID reservationId) {
+        return new LiveRoomClient.Connection(userId, reservationId);
     }
 
-    /** 기다리지 않고 이 회차의 예약과 작업 시각을 2분 앞당긴다. */
-    private void passTwoMinutes() {
-        db.update("update session_entry_seats set expires_at=expires_at - interval 2 minute where session_id=?", session);
-        db.update("update live_disconnect_tasks set next_attempt_at=next_attempt_at - interval 2 minute where session_id=?",
-                session);
+    /** 이 회차에서 제거를 요청한 연결. */
+    private List<LiveRoomClient.Connection> removals() {
+        var removed = ArgumentCaptor.forClass(LiveRoomClient.Connection.class);
+        verify(rooms, atLeast(0)).remove(eq(session), removed.capture());
+        return removed.getAllValues();
     }
 
     private boolean holdsConnection() {
@@ -554,7 +574,7 @@ class LiveDisconnectIntegrationTest {
     }
 
     private long register() {
-        long id = registration.registerEmail(UUID.randomUUID() + "@example.test", "{noop}fixture", "참가자");
+        long id = registration.registerEmail(UUID.randomUUID() + "@example.test", "{noop}" + PASSWORD, "참가자");
         accounts.add(id);
         return id;
     }
