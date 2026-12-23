@@ -239,6 +239,17 @@ class LiveEventServiceTest {
                 SessionErrorCode.INVALID_LIVE_SIGNATURE);
     }
 
+    /** 서명은 발급 시각부터 유효하다. LiveKit 서버의 시계가 조금 빨라도 알림을 받아야 한다. */
+    @Test
+    void eventFromAServerWithASlightlyFastClockIsAccepted() throws Exception {
+        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION)).thenReturn(true);
+        var body = joined(RESERVATION.toString());
+
+        service.handle(LiveWebhook.sign(body, KEY, SECRET, Instant.now().plusSeconds(330)), body);
+
+        verify(seats).confirmReservation(USER, STUDY, SESSION, RESERVATION);
+    }
+
     @Test
     void signedBodyThatCannotBeParsedIsRejected() {
         assertRejected(() -> receive("{\"event\":"), SessionErrorCode.INVALID_LIVE_SIGNATURE);
