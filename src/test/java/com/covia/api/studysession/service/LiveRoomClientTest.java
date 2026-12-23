@@ -16,6 +16,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Duration;
@@ -142,20 +143,20 @@ class LiveRoomClientTest {
     }
 
     @Test
-    void unreachableServerIsReported() {
+    void unreachableServerIsReportedWithItsCause() {
         liveKit.stop(0);
 
-        assertThatThrownBy(() -> client.disconnect(33, 11, SID)).isInstanceOf(Exception.class);
+        assertThatThrownBy(() -> client.disconnect(33, 11, SID)).hasRootCauseInstanceOf(ConnectException.class);
     }
 
     @ParameterizedTest
     @CsvSource({LOOKUP + "," + SILENT, REMOVAL + "," + SILENT, DELETION + "," + SILENT, LOOKUP + "," + ENDLESS})
-    void requestWithoutACompleteResponseIsAbandoned(String request, int behavior) {
+    void requestWithoutACompleteResponseIsAbandonedAsATimeout(String request, int behavior) {
         replies.put(request, new Reply(behavior, null));
 
         // 제한 시간은 3초다. HTTP 클라이언트의 기본값 10초에 기대는 구현과 구분한다.
         assertTimeoutPreemptively(Duration.ofSeconds(8), () ->
-                assertThatThrownBy(commandUsing(request)).isInstanceOf(Exception.class));
+                assertThatThrownBy(commandUsing(request)).hasStackTraceContaining("InterruptedIOException: timeout"));
     }
 
     /** metadata는 원문 그대로다. 예약 ID인지는 호출한 쪽이 판단한다. */

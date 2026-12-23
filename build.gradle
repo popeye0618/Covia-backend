@@ -53,6 +53,13 @@ dependencies {
     testAnnotationProcessor 'org.projectlombok:lombok'
 }
 
+tasks.withType(Test).configureEach {
+    // 셸에 LiveKit 설정이 있으면 테스트의 예약 실행이 같은 DB의 끊기 작업을 가져가므로 비운다.
+    environment 'LIVEKIT_URL', ''
+    environment 'LIVEKIT_API_KEY', ''
+    environment 'LIVEKIT_API_SECRET', ''
+}
+
 tasks.named('test') {
     useJUnitPlatform {
         excludeTags 'redis-integration'

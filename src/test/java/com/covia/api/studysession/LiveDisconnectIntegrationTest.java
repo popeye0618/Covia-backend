@@ -48,8 +48,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -147,6 +149,21 @@ class LiveDisconnectIntegrationTest {
         assertThat(tasksOf(preparing)).isEmpty();
     }
 
+    /** 화상을 쓰지 않는 환경에서 처리되지 않을 작업이 쌓이지 않게 한다. */
+    @Test
+    void withoutLiveKitSettingsLeavingRequestsDisconnectOnlyIfASeatWasFreed() {
+        when(rooms.isConfigured()).thenReturn(false);
+        long withoutSeat = register();
+        addToStudy(study, withoutSeat);
+        connect(member, study, session);
+
+        studies.leave(withoutSeat, study);
+        studies.leave(member, study);
+
+        assertThat(seatsOf(session)).isEmpty();
+        assertThat(tasksOf(session)).containsExactly(member);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void leavingTheLiveRoomFreesTheSeatWhetherOrNotTheConnectionWasConfirmed(boolean confirmed) throws Exception {
@@ -193,6 +210,17 @@ class LiveDisconnectIntegrationTest {
         assertThat(tasksOf(session)).containsExactly(ROOM);
     }
 
+    @Test
+    void leavingAfterTheStudyClosedIsRejectedAndKeepsTheRoomDeletion() throws Exception {
+        var reservation = connect(member, study, session);
+        sessions.end(leader, study, session);
+        studies.close(leader, study, 0);
+
+        rejects(leaveLive(member, study, session, reservation), StudyErrorCode.STUDY_CLOSED);
+
+        assertThat(tasksOf(session)).containsExactly(ROOM);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"{}", "{\"reservationId\":null}", "{\"reservationId\":\"R5\"}"})
     void leavingWithoutAValidReservationIdIsRejected(String body) throws Exception {
@@ -228,20 +256,50 @@ class LiveDisconnectIntegrationTest {
         assertThat(tasksOf(session)).isEmpty();
     }
 
+    /** 접속하는 중에 끊으면 확인과 제거 사이에 들어온 새 기기의 연결이 끊길 수 있다. */
     @Test
-    void confirmedSwitchDisconnectsTheOldDeviceEvenBeforeTheNewOneConnects() {
+    void confirmedSwitchKeepsTheOldDeviceUntilTheNewReservationExpires() {
         var old = connect(member, study, session);
-        var newDevice = UUID.randomUUID();
-        assertThat(liveEntry.join(member, study, session, false, newDevice, null))
+        assertThat(liveEntry.join(member, study, session, false, UUID.randomUUID(), null))
                 .isEqualTo(new SessionSeatDecision.SwitchRequired(old));
         assertThat(tasksOf(session)).as("전환을 확인하기 전").isEmpty();
 
         var current = switchDevice(member, study, session, old);
+        connected(old);
+        disconnects.processDue();
+        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
         assertThat(tasksOf(session)).containsExactly(member);
-        when(rooms.findConnection(session, member)).thenReturn(Optional.of(new LiveRoomClient.Connection(SID, old.toString())));
+
+        passTwoMinutes();
+        disconnects.processDue();
+        verify(rooms).disconnect(session, member, SID);
+        assertThat(seatsOf(session)).isEqualTo(Map.of(member, current));
+        assertThat(tasksOf(session)).isEmpty();
+    }
+
+    @Test
+    void switchingAgainDoesNotCutTheSecondDeviceWhileTheThirdIsConnecting() {
+        var second = switchDevice(member, study, session, connect(member, study, session));
+        assertThat(liveEntry.confirmReservation(member, study, session, second, JOINED_AT_MS + 1)).isTrue();
+        passTwoMinutes();
+        switchDevice(member, study, session, second);
+        connected(second);
+
         disconnects.processDue();
 
-        verify(rooms).disconnect(session, member, SID);
+        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
+        assertThat(tasksOf(session)).containsExactly(member, member);
+    }
+
+    @Test
+    void newDeviceThatConnectedAfterTheSwitchIsKept() {
+        var current = switchDevice(member, study, session, connect(member, study, session));
+        assertThat(liveEntry.confirmReservation(member, study, session, current, JOINED_AT_MS + 1)).isTrue();
+        connected(current);
+
+        disconnects.processDue();
+
+        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
         assertThat(seatsOf(session)).isEqualTo(Map.of(member, current));
         assertThat(tasksOf(session)).isEmpty();
     }
@@ -333,6 +391,42 @@ class LiveDisconnectIntegrationTest {
         assertThat(taskIds(session)).singleElement().satisfies(id -> assertThat(id).isNotEqualTo(first));
     }
 
+    /** 서버 두 대가 같은 작업을 읽고, 한쪽이 끝낸 뒤 다른 쪽이 실패한다. */
+    @Test
+    void lateFailureOfAnotherServerNeitherRevivesTheTaskNorTouchesANewerOne() throws Exception {
+        tasks.enqueueMember(session, member);
+        var slowIsWaiting = new CountDownLatch(1);
+        var releaseSlow = new CountDownLatch(1);
+        var lookups = new AtomicInteger();
+        when(rooms.findConnection(session, member)).thenAnswer(call -> {
+            if (lookups.incrementAndGet() > 1) {
+                return Optional.empty();
+            }
+            slowIsWaiting.countDown();
+            assertThat(releaseSlow.await(10, TimeUnit.SECONDS)).isTrue();
+            throw new IllegalStateException("LiveKit 요청 실패");
+        });
+
+        try (var servers = Executors.newFixedThreadPool(2)) {
+            var slow = servers.submit(disconnects::processDue);
+            try {
+                assertThat(slowIsWaiting.await(10, TimeUnit.SECONDS)).isTrue();
+                servers.submit(disconnects::processDue).get(10, TimeUnit.SECONDS);
+                assertThat(lookups).as("두 서버가 같은 작업을 처리했다").hasValue(2);
+                assertThat(tasksOf(session)).isEmpty();
+
+                tasks.enqueueMember(session, member);
+                var newer = db.queryForList("select * from live_disconnect_tasks where session_id=?", session);
+                releaseSlow.countDown();
+                slow.get(10, TimeUnit.SECONDS);
+
+                assertThat(db.queryForList("select * from live_disconnect_tasks where session_id=?", session)).isEqualTo(newer);
+            } finally {
+                releaseSlow.countDown();
+            }
+        }
+    }
+
     /** 트랜잭션이나 DB 연결을 잡은 채 LiveKit을 기다리면, LiveKit이 멈출 때 다른 요청이 쓸 연결이 줄어든다. */
     @Test
     void liveKitIsCalledWithoutHoldingADatabaseConnection() {
@@ -392,7 +486,7 @@ class LiveDisconnectIntegrationTest {
     }
 
     @Test
-    void tasksAreProcessedEverySecondWithoutWaitingForOtherScheduledWork(
+    void processingIsScheduledWithAOneSecondDelayAndTheSchedulerHasThreeThreads(
             @Autowired List<ScheduledTaskHolder> holders, @Value("${spring.task.scheduling.pool.size:1}") int poolSize) {
         assertThat(holders).flatExtracting(ScheduledTaskHolder::getScheduledTasks)
                 .filteredOn(task -> task.toString().endsWith("LiveDisconnectService.processDue"))
@@ -437,6 +531,18 @@ class LiveDisconnectIntegrationTest {
         }
         assertThat(seatsOf(first)).isEmpty();
         assertThat(seatsOf(second)).isEmpty();
+    }
+
+    private void connected(UUID reservationId) {
+        when(rooms.findConnection(session, member))
+                .thenReturn(Optional.of(new LiveRoomClient.Connection(SID, reservationId.toString())));
+    }
+
+    /** 기다리지 않고 이 회차의 예약과 작업 시각을 2분 앞당긴다. */
+    private void passTwoMinutes() {
+        db.update("update session_entry_seats set expires_at=expires_at - interval 2 minute where session_id=?", session);
+        db.update("update live_disconnect_tasks set next_attempt_at=next_attempt_at - interval 2 minute where session_id=?",
+                session);
     }
 
     private boolean holdsConnection() {
