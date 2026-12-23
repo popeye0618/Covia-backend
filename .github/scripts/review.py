@@ -19,6 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from html import escape
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote
 
@@ -36,7 +37,6 @@ NAMES = {"quality": "코드 품질", "correctness": "정확성·동시성", "sec
 HUMAN = "통과 · 사람 확인 필요"  # merge.py가 이 문구를 보고 자동 머지를 멈춘다.
 
 SECTIONS = ("요약", "변경 사항", "개발 AI가 정한 것", "되돌리는 방법", "확인한 것", "확인하지 못한 것")
-INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 KINDS = {"access": "권한", "data": "데이터", "settings": "설정·비용", "gate": "검증 규칙"}
 OWNERS = {"access": "security", "data": "database", "settings": "design", "gate": "design"}
 
@@ -76,46 +76,50 @@ def check_pr(pr):
         raise Stop("main을 대상으로 열린, 초안이 아닌 PR만 검증합니다.")
 
 
-def code_text(text):
-    # 코드 안의 글자와 숫자는 내용으로 세되 제목이나 태그로 해석하지 않는다.
-    return re.sub(r"\W", "_", text)
+class DescriptionParser(HTMLParser):
+    HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6", "summary")
 
+    def __init__(self):
+        super().__init__()
+        self.filled = set()
+        self.current = None
+        self.title = None
+        self.details_depth = 0
+        self.heading_depth = 0
 
-def description_lines(body):
-    fence = None
-    comment = ""
-    for line in (body or "").splitlines():
-        if fence:
-            if re.fullmatch(f"{fence}{fence[0]}*", line.strip()):
-                fence = None
-            else:
-                yield code_text(line)
-            continue
-        line = INLINE_CODE.sub(lambda match: code_text(match[0]), line)
-        # 닫히지 않은 주석의 시작 표시는 다음 줄로 넘긴다.
-        line = re.sub(r"<!--.*?-->", "", comment + line)
-        line, comment, _ = line.partition("<!--")
-        opening = re.match(r"`{3,}|~{3,}", line.lstrip())
-        if opening:
-            fence = opening[0]
-            comment = ""
-        elif line.strip():
-            yield line
+    def handle_starttag(self, tag, attrs):
+        if tag == "details":
+            self.details_depth += 1
+        elif tag in self.HEADINGS:
+            self.heading_depth += 1
+            if not self.details_depth and tag in ("h1", "h2"):
+                self.current = None
+                self.title = [] if tag == "h2" else None
+        elif tag == "img" and not self.heading_depth and self.current in SECTIONS:
+            self.filled.add(self.current)
+
+    def handle_endtag(self, tag):
+        if tag == "details":
+            self.details_depth -= 1
+        elif tag in self.HEADINGS:
+            self.heading_depth -= 1
+            if tag == "h2" and self.title is not None:
+                self.current = "".join(self.title).strip()
+                self.title = None
+
+    def handle_data(self, data):
+        if self.title is not None:
+            self.title.append(data)
+        elif not self.heading_depth and self.current in SECTIONS and any(c.isalnum() for c in data):
+            self.filled.add(self.current)
 
 
 def check_description(body):
-    filled = set()
-    current, details = None, 0
-    for line in description_lines(body):
-        if not details and line.startswith("## "):
-            current = line[3:].strip()
-        elif current in SECTIONS:
-            text = re.sub(r"</?(?:details|summary)\b[^>]*>", "", line, flags=re.I)
-            if any(c.isalnum() for c in text):
-                filled.add(current)
-        for tag in re.findall(r"<details\b|</details\s*>", line, re.I):
-            details = max(0, details - 1) if tag.startswith("</") else details + 1
-    missing = [name for name in SECTIONS if name not in filled]
+    payload = json.dumps({"text": body or "", "mode": "gfm"})
+    parser = DescriptionParser()
+    parser.feed(run("gh", "api", "markdown", "--input", "-", input=payload))
+    parser.close()
+    missing = [name for name in SECTIONS if name not in parser.filled]
     if missing:
         raise Stop("PR 본문에서 빠졌거나 비어 있는 항목: " + ", ".join(missing))
 
