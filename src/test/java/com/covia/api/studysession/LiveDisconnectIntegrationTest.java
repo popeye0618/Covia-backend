@@ -366,7 +366,6 @@ class LiveDisconnectIntegrationTest {
     void connectionOfTheCurrentSeatIsKeptEvenIfItsReservationExpired() {
         var current = reserve(member, study, session);
         expire(member);
-        tasks.enqueueMember(session, member);
         when(rooms.listConnections(session)).thenReturn(List.of(connection(member, current)));
 
         disconnects.processDue();
