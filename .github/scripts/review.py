@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from html import escape
@@ -39,6 +40,8 @@ HUMAN = "통과 · 사람 확인 필요"  # merge.py가 이 문구를 보고 자
 SECTIONS = ("요약", "변경 사항", "개발 AI가 정한 것", "되돌리는 방법", "확인한 것", "확인하지 못한 것")
 KINDS = {"access": "권한", "data": "데이터", "settings": "설정·비용", "gate": "검증 규칙"}
 OWNERS = {"access": "security", "data": "database", "settings": "design", "gate": "design"}
+SEVERITIES = ("blocker", "major", "minor")
+CATEGORIES = {"decision": "결정할 것", "notice": "알아둘 것", "test": "테스트 제안"}
 
 
 def object_schema(fields):
@@ -48,7 +51,8 @@ def object_schema(fields):
 CHANGE = {"kind": {"type": "string", "enum": list(KINDS)},
           "change": {"type": "string"}, "risk": {"type": "string"},
           "file": {"type": "string"}, "line": {"type": "integer"}}
-FINDING = {"severity": {"type": "string", "enum": ["blocking", "advisory"]},
+FINDING = {"severity": {"type": "string", "enum": list(SEVERITIES)},
+           "category": {"type": "string", "enum": list(CATEGORIES)},
            "file": {"type": "string"}, "line": {"type": "integer"}, "title": {"type": "string"},
            "scenario": {"type": "string"}, "suggestion": {"type": "string"},
            "impact": {"type": "string"}, "repeated": {"type": "boolean"}}
@@ -96,8 +100,9 @@ class DescriptionParser(HTMLParser):
         if not self.stack and tag in ("h1", "h2"):
             self.current = None
             self.title = [] if tag == "h2" else None
-        footnotes = tag == "section" and "data-footnotes" in dict(attrs)
-        self.stack.append((tag, tag in self.HEADINGS or footnotes))
+        footnote = (tag == "section" and "data-footnotes" in dict(attrs)
+                    or tag == "a" and "data-footnote-ref" in dict(attrs))
+        self.stack.append((tag, tag in self.HEADINGS or footnote))
 
     def handle_endtag(self, tag):
         if not self.stack or self.stack[-1][0] != tag:
@@ -182,12 +187,14 @@ def previous_findings(previous, name):
     blocks = []
     in_field = copying = False
     for line in (previous or "").splitlines():
+        if line == "### Minor 지적":
+            break
         if re.match(r"^ {0,3}#{1,6}(?:\s|$)", line):
             in_field = line.startswith(f"#### {name} · ")
             copying = False
         elif in_field:
             if line.startswith("**["):
-                copying = line.startswith("**[수정 필요")
+                copying = line.startswith(("**[Blocker", "**[Major"))
                 if copying:
                     blocks.append([])
             if copying:
@@ -198,26 +205,73 @@ def previous_findings(previous, name):
 def field_status(data):
     if data is None:
         return "미완료"
-    if any(f["severity"] == "blocking" for f in data["findings"]):
+    if any(f["severity"] == "blocker" for f in data["findings"]):
         return "수정 필요"
     return "통과"
 
 
+def finding_count(findings, severity):
+    items = [item for item in findings if item["severity"] == severity]
+    repeated = sum(item["repeated"] for item in items) if severity != "minor" else 0
+    return str(len(items)) + (f" (반복 {repeated})" if repeated else "")
+
+
 def summary_table(results, statuses, carried):
-    rows = ["| 분야 | 결과 | 수정 필요 | 참고 | 요약 |", "| --- | --- | --- | --- | --- |"]
+    rows = ["| 분야 | 결과 | Blocker | Major | Minor | 요약 |", "| --- | --- | --- | --- | --- | --- |"]
     for reviewer, name in NAMES.items():
         data = results.get(reviewer)
         if data is None:
             count = len(carried[reviewer])
             summary = "검증이 끝나지 않음" + (f" · 직전 지적 {count}건 남음" if count else "")
-            rows.append(f"| {name} | 미완료 | - | - | {summary} |")
+            rows.append(f"| {name} | 미완료 | - | - | - | {summary} |")
             continue
-        blocking = [f for f in data["findings"] if f["severity"] == "blocking"]
-        repeated = sum(f["repeated"] for f in blocking)
-        count = str(len(blocking)) + (f" (반복 {repeated})" if repeated else "")
-        advisory = len(data["findings"]) - len(blocking)
-        rows.append(f"| {name} | {statuses[reviewer]} | {count} | {advisory} | {one_line(data['summary'])} |")
+        counts = " | ".join(finding_count(data["findings"], severity) for severity in SEVERITIES)
+        rows.append(f"| {name} | {statuses[reviewer]} | {counts} | {one_line(data['summary'])} |")
     return "### 분야별 요약\n\n" + "\n".join(rows)
+
+
+def split_findings(results):
+    important, minors = [], []
+    majors = defaultdict(set)
+    for reviewer in NAMES:
+        data = results.get(reviewer)
+        if data is None:
+            continue
+        for item in data["findings"]:
+            if item["severity"] == "minor":
+                minors.append((reviewer, item))
+                continue
+            important.append((reviewer, item))
+            if item["severity"] == "major":
+                majors[item["file"], item["line"]].add(reviewer)
+    return important, minors, majors
+
+
+def finding_group(item, majors):
+    if item["severity"] == "blocker":
+        return "고칠 것"
+    if len(majors[item["file"], item["line"]]) > 1:
+        return CATEGORIES["decision"]
+    return CATEGORIES[item["category"]]
+
+
+def finding_label(item):
+    label = item["severity"].capitalize()
+    if item["severity"] != "minor" and item["repeated"]:
+        label += " · 반복"
+    return label
+
+
+def finding_table(findings, majors, base):
+    groups = {group: [] for group in ("고칠 것", *CATEGORIES.values())}
+    for reviewer, item in findings:
+        group = finding_group(item, majors)
+        groups[group].append(f"| {group} | {finding_label(item)} | {NAMES[reviewer]} | {one_line(item['title'])} "
+                             f"| {code_link(item, base, short=True)} |")
+    rows = ["| 구분 | 등급 | 분야 | 내용 | 위치 |", "| --- | --- | --- | --- | --- |"]
+    for group in groups.values():
+        rows.extend(group)
+    return "### 지적 사항\n\n" + "\n".join(rows)
 
 
 def split_changes(results):
@@ -250,11 +304,9 @@ def change_table(changes, base):
     return "### 주요 변경\n\n" + "\n".join(rows)
 
 
-def finding_text(item, base):
-    label = "참고"
-    if item["severity"] == "blocking":
-        label = "수정 필요 · 반복" if item["repeated"] else "수정 필요"
-    return (f"**[{label}] {one_line(item['title'])}**\n\n"
+def finding_text(item, base, first=""):
+    return (f"**[{finding_label(item)}] {one_line(item['title'])}**\n\n"
+            f"{first}"
             f"- 위치: {code_link(item, base)}\n"
             f"- 영향: {one_line(item['impact'])}\n"
             f"- 문제: {one_line(item['scenario'])}\n"
@@ -268,51 +320,68 @@ def change_text(item, base):
             f"- 잘못되면 생기는 일: {one_line(item['risk'])}")
 
 
-def detail_blocks(results, statuses, carried, others, base):
+def detail_blocks(results, statuses, carried, others, majors, base):
     order = ("수정 필요", "미완료", "통과")
     for reviewer in sorted(NAMES, key=lambda r: order.index(statuses[r])):
         yield "heading", f"#### {NAMES[reviewer]} · {statuses[reviewer]}"
         data = results.get(reviewer)
         if data is None:
             yield "missing", "이번 검증이 끝나지 않았습니다."
-            if carried[reviewer]:
-                yield "missing", "직전 검증에서 남은 지적:"
-                for block in carried[reviewer]:
-                    yield "blocking", block
+            for index, block in enumerate(carried[reviewer]):
+                severity = "blocker" if block.startswith("**[Blocker") else "major"
+                prefix = "직전 검증에서 남은 지적:\n\n" if index == 0 else ""
+                yield severity, prefix + block
             continue
 
         if data["detail"].strip():
             yield "detail", detail_text(data["detail"])
-        for severity in ("blocking", "advisory"):
+        for severity in ("blocker", "major"):
             for item in data["findings"]:
                 if item["severity"] == severity:
-                    yield severity, finding_text(item, base)
+                    first = f"- 구분: {finding_group(item, majors)}\n" if severity == "major" else ""
+                    yield severity, finding_text(item, base, first)
         for item in others[reviewer]:
             yield "change", change_text(item, base)
 
 
-def format_comment(top, blocks):
+def trim_details(blocks, excess):
+    for category in ("detail", "change", "major"):
+        for i in reversed(range(len(blocks))):
+            if excess <= 0:
+                return excess
+            kind, text = blocks[i]
+            if kind == category:
+                excess -= len(text) + 2
+                blocks[i] = (kind, "")
+    return excess
+
+
+def format_comment(top, blocks, minors):
     heading = "\n\n### 상세 설명"
     start = "\n\n".join(top) + heading
+    opening = f"### Minor 지적\n\n<details><summary>{len(minors)}건</summary>"
+    closing = "</details>"
+    wrapper = len(opening) + len(closing) + 4
     excess = len(start) + sum(len(text) + 2 for _, text in blocks) - MAX_COMMENT
+    if minors:
+        excess += wrapper + sum(len(text) + 2 for text in minors)
     if excess > 0:
-        note = "길이 제한으로 상세 설명의 일부를 생략했습니다."
+        note = "길이 제한으로 일부 내용을 생략했습니다."
         excess += len(note) + 2
-        for category in ("advisory", "detail", "change"):
-            for i in reversed(range(len(blocks))):
-                if excess <= 0:
-                    break
-                kind, text = blocks[i]
-                if kind == category:
-                    excess -= len(text) + 2
-                    blocks[i] = (kind, "")
-        if excess > 0:
-            note = "길이 제한으로 수정 필요 지적의 뒷부분도 생략했습니다."
+        while minors and excess > 0:
+            excess -= len(minors.pop()) + 2
+            if not minors:
+                excess -= wrapper
+        if trim_details(blocks, excess) > 0:
+            note = "길이 제한으로 Blocker 지적의 뒷부분도 생략했습니다."
         if len(start) + len(note) + 2 > MAX_COMMENT:
             end = heading + "\n\n길이 제한으로 요약 일부와 상세 설명을 생략했습니다."
             return start[:MAX_COMMENT - len(end)].rsplit("\n", 1)[0].rstrip() + end
         start += "\n\n" + note
-    return "\n\n".join([start] + [text for _, text in blocks if text])[:MAX_COMMENT]
+    parts = [start] + [text for _, text in blocks if text]
+    if minors:
+        parts.extend([opening, *minors, closing])
+    return "\n\n".join(parts)[:MAX_COMMENT]
 
 
 def render(results, sha, repo_url, files, previous):
@@ -327,18 +396,22 @@ def render(results, sha, repo_url, files, previous):
         state, title = "success", "통과"
 
     base = f"{repo_url}/blob/{sha}"
+    findings, minors, majors = split_findings(results)
     changes, others = split_changes(results)
     protected = merge.needs_human({"filename": name} for name in files)
-    manual = bool(changes or protected)
+    manual = bool(majors or any(carried.values()) or changes or protected)
     top = [f"{MARKER}\n## 검증 결과: {title}",
            f"기준 커밋 `{sha[:7]}` · Codex · {'수동' if manual else '자동'} 머지 대상",
            summary_table(results, statuses, carried)]
+    if findings:
+        top.append(finding_table(findings, majors, base))
     if changes:
         top.append(change_table(changes, base))
     if protected:
         top.append("### 수동 머지 대상 파일\n\n" + merge.file_list(protected))
-    blocks = list(detail_blocks(results, statuses, carried, others, base))
-    return state, manual, format_comment(top, blocks)
+    blocks = list(detail_blocks(results, statuses, carried, others, majors, base))
+    folded = [finding_text(item, base, f"- 분야: {NAMES[r]}\n") for r, item in minors]
+    return state, manual, format_comment(top, blocks, folded)
 
 
 def merge_commit(number, head):
