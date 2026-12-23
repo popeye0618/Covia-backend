@@ -333,24 +333,23 @@ class LiveDisconnectIntegrationTest {
         assertThat(taskIds(session)).singleElement().satisfies(id -> assertThat(id).isNotEqualTo(first));
     }
 
+    /** 트랜잭션이나 DB 연결을 잡은 채 LiveKit을 기다리면, LiveKit이 멈출 때 다른 요청이 쓸 연결이 줄어든다. */
     @Test
-    void liveKitIsCalledOutsideADatabaseTransaction() {
+    void liveKitIsCalledWithoutHoldingADatabaseConnection() {
         connect(member, study, session);
         tasks.enqueueMember(session, leader);
         tasks.enqueueRoom(session);
-        var transactional = new ArrayList<Boolean>();
+        var holding = new ArrayList<Boolean>();
         when(rooms.findConnection(session, leader)).thenAnswer(call -> {
-            transactional.add(TransactionSynchronizationManager.isActualTransactionActive());
+            holding.add(holdsConnection());
             return Optional.of(new LiveRoomClient.Connection(SID, ""));
         });
-        doAnswer(call -> transactional.add(TransactionSynchronizationManager.isActualTransactionActive()))
-                .when(rooms).disconnect(session, leader, SID);
-        doAnswer(call -> transactional.add(TransactionSynchronizationManager.isActualTransactionActive()))
-                .when(rooms).deleteRoom(session);
+        doAnswer(call -> holding.add(holdsConnection())).when(rooms).disconnect(session, leader, SID);
+        doAnswer(call -> holding.add(holdsConnection())).when(rooms).deleteRoom(session);
 
         disconnects.processDue();
 
-        assertThat(transactional).containsExactly(false, false, false);
+        assertThat(holding).containsExactly(false, false, false);
     }
 
     @Test
@@ -438,6 +437,10 @@ class LiveDisconnectIntegrationTest {
         }
         assertThat(seatsOf(first)).isEmpty();
         assertThat(seatsOf(second)).isEmpty();
+    }
+
+    private boolean holdsConnection() {
+        return TransactionSynchronizationManager.hasResource(db.getDataSource());
     }
 
     private void lockSession(long id, String option) {

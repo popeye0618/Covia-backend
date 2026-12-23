@@ -3,6 +3,7 @@ package com.covia.api.auth.withdrawal;
 import com.covia.api.auth.repository.WithdrawalSessionCleanupTasks;
 import com.covia.api.study.dto.StudyCreateIn;
 import com.covia.api.study.service.StudyService;
+import com.covia.api.study.service.StudyWithdrawalCallback;
 import com.covia.api.studysession.dto.SessionCreateIn;
 import com.covia.api.studysession.service.SessionLiveEntryService;
 import com.covia.api.studysession.service.SessionService;
@@ -10,6 +11,7 @@ import com.covia.api.user.api.UserRegistration;
 import com.covia.api.auth.service.WithdrawalSessionCleanupService;
 import com.covia.api.user.api.UserAccountAccess;
 import com.covia.api.user.api.UserWithdrawal;
+import com.covia.api.user.api.withdrawal.WithdrawalContext;
 import com.covia.api.user.repository.UserRepository;
 import jakarta.servlet.Filter;
 import jakarta.servlet.http.Cookie;
@@ -26,6 +28,7 @@ import org.springframework.session.data.redis.RedisIndexedSessionRepository;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -33,6 +36,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -43,6 +47,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
@@ -68,6 +73,8 @@ class WithdrawalIntegrationTest {
     @Autowired WebApplicationContext context;
     @Autowired UserRegistration signup;
     @Autowired StudyService studies;
+    @Autowired StudyWithdrawalCallback studyWithdrawal;
+    @Autowired TransactionTemplate transactions;
     @Autowired SessionService studySessions;
     @Autowired SessionLiveEntryService liveEntry;
     @Autowired UserRepository users;
@@ -156,6 +163,27 @@ class WithdrawalIntegrationTest {
         // 알림을 잃으면 자리 없이 접속해 있을 수 있어, 자리가 없어도 진행 중 회차면 끊는다.
         assertThat(disconnectTasks(owner)).containsExactlyInAnyOrder(seatedSession, otherSeatedSession, withoutSeatSession);
         assertThat(disconnectTasks(leader)).isEmpty();
+    }
+
+    /** 탈퇴가 스터디를 독점하면, 여러 스터디를 함께 하는 회원들이 동시에 탈퇴할 때 서로를 기다리다 실패할 수 있다. */
+    @Test
+    void doesNotWaitForAnotherMembersWithdrawalFromTheSameStudy() throws Exception {
+        long leader = register(UUID.randomUUID() + "@example.test");
+        long other = register(UUID.randomUUID() + "@example.test");
+        long shared = study(leader, owner);
+        jdbc.update("insert into study_members(study_id,user_id) values (?,?)", shared, other);
+        Cookie browser = login();
+
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            transactions.executeWithoutResult(status -> {
+                studyWithdrawal.execute(new WithdrawalContext(other, LocalDateTime.now()));
+                var withdrawal = worker.submit(() -> withdraw(browser, PASSWORD).andExpect(status().isOk()));
+                assertThatCode(() -> withdrawal.get(10, TimeUnit.SECONDS)).doesNotThrowAnyException();
+            });
+        }
+
+        assertThat(memberStatus(shared, owner)).isEqualTo("LEFT");
+        assertThat(memberStatus(shared, other)).isEqualTo("LEFT");
     }
 
     @Test
