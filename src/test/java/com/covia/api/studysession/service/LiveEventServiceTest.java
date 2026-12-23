@@ -5,6 +5,7 @@ import com.covia.api.global.error.ErrorCode;
 import com.covia.api.study.error.StudyErrorCode;
 import com.covia.api.studysession.LiveWebhook;
 import com.covia.api.studysession.error.SessionErrorCode;
+import com.covia.api.studysession.repository.SessionSeatRepository.RecordedConnection;
 import com.covia.api.studysession.repository.StudySessionRepository;
 import com.covia.api.studysession.service.LiveRoomClient.Connection;
 import io.livekit.server.AccessToken;
@@ -92,6 +93,44 @@ class LiveEventServiceTest {
         receive(joined(RESERVATION));
 
         verify(rooms).disconnect(SESSION, CONNECTION, SID);
+    }
+
+    /** 확정하지 않고 잠금이 풀린 직후, 다른 서버의 비교가 목록에서 같은 접속을 찾아 확정했다. */
+    @Test
+    void connectionConfirmedByAnotherServerRightAfterTheEventWasIgnoredIsKept() throws Exception {
+        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenReturn(false);
+        seatIsConfirmedFor(JOINED_AT_MS);
+
+        receive(joined(RESERVATION));
+
+        verifyNoInteractions(rooms);
+    }
+
+    @ParameterizedTest
+    @MethodSource("ineligible")
+    void ineligibleMemberIsDisconnectedEvenIfTheSeatIsConfirmedForTheConnection(ErrorCode reason) throws Exception {
+        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenThrow(new BizException(reason));
+        seatIsConfirmedFor(JOINED_AT_MS);
+
+        receive(joined(RESERVATION));
+
+        verify(rooms).disconnect(SESSION, CONNECTION, SID);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {JOINED_AT_MS - 1, JOINED_AT_MS + 1})
+    void connectionIsDisconnectedIfTheSeatIsConfirmedForAnotherOne(long joinedAtMs) throws Exception {
+        when(seats.confirmReservation(USER, STUDY, SESSION, RESERVATION, JOINED_AT_MS)).thenReturn(false);
+        seatIsConfirmedFor(joinedAtMs);
+
+        receive(joined(RESERVATION));
+
+        verify(rooms).disconnect(SESSION, CONNECTION, SID);
+    }
+
+    private void seatIsConfirmedFor(long joinedAtMs) {
+        when(seats.findRecordedConnection(USER, SESSION, RESERVATION))
+                .thenReturn(Optional.of(new RecordedConnection(true, joinedAtMs)));
     }
 
     @Test
