@@ -8,8 +8,10 @@ import com.covia.api.studysession.dto.SessionDetailOut;
 import com.covia.api.studysession.dto.SessionHeaderOut;
 import com.covia.api.studysession.dto.SessionJoinIn;
 import com.covia.api.studysession.dto.SessionJoinOut;
+import com.covia.api.studysession.dto.SessionLeaveIn;
 import com.covia.api.studysession.dto.SessionPlanUpdateIn;
 import com.covia.api.studysession.service.LiveJoinService;
+import com.covia.api.studysession.service.SessionLiveEntryService;
 import com.covia.api.studysession.service.SessionService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -33,6 +35,7 @@ import java.util.UUID;
 public class SessionController {
     private final SessionService sessions;
     private final LiveJoinService liveJoin;
+    private final SessionLiveEntryService liveEntry;
 
     @GetMapping
     public ResponseEntity<ApiResponse<List<SessionHeaderOut>>> list(
@@ -74,6 +77,14 @@ public class SessionController {
             @AuthenticationPrincipal LoginUserDetails caller, @PathVariable long studyId,
             @PathVariable long sessionId, @Valid @RequestBody SessionJoinIn input) {
         return ApiResponse.ok(CommonSuccessCode.OK, null, liveJoin.join(caller.getUserId(), studyId, sessionId, input));
+    }
+
+    @PostMapping("/{sessionId}/live/leave")
+    public ResponseEntity<ApiResponse<Void>> leave(
+            @AuthenticationPrincipal LoginUserDetails caller, @PathVariable long studyId,
+            @PathVariable long sessionId, @Valid @RequestBody SessionLeaveIn input) {
+        liveEntry.leave(caller.getUserId(), studyId, sessionId, input.reservationId());
+        return ApiResponse.ok();
     }
 
     @PostMapping("/{sessionId}/end")

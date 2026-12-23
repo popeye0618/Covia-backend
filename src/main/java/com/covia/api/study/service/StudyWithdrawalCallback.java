@@ -1,6 +1,7 @@
 package com.covia.api.study.service;
 
 import com.covia.api.global.error.BizException;
+import com.covia.api.study.api.StudyLiveAccess;
 import com.covia.api.study.error.StudyErrorCode;
 import com.covia.api.study.repository.StudyMemberRepository;
 import com.covia.api.study.repository.StudyRepository;
@@ -17,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class StudyWithdrawalCallback implements WithdrawalCallback {
     private final StudyRepository studies;
     private final StudyMemberRepository members;
+    private final StudyLiveAccess liveAccess;
 
     @Override
     public void validate(WithdrawalContext context) {
@@ -27,6 +29,8 @@ public class StudyWithdrawalCallback implements WithdrawalCallback {
 
     @Override
     public void execute(WithdrawalContext context) {
+        var studyIds = members.findActiveStudyIds(context.userId());
         members.leaveActiveStudies(context.userId(), context.withdrawnAt());
+        liveAccess.leave(context.userId(), studyIds);
     }
 }

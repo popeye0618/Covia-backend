@@ -49,6 +49,12 @@ public interface StudyMemberRepository extends JpaRepository<StudyMember, Long> 
             """)
     Optional<StudyMember> findActiveForUpdate(Long userId, Long studyId);
 
+    @Query("""
+            select s.id from StudyMember m join m.study s
+            where m.userId = :userId and m.memberStatus = ACTIVE and s.deletedAt is null
+            """)
+    List<Long> findActiveStudyIds(Long userId);
+
     @Modifying
     @Query("""
             update StudyMember m set m.memberStatus = LEFT, m.leftAt = :withdrawnAt
