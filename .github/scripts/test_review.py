@@ -30,6 +30,7 @@ KINDS = {"access": "권한", "data": "데이터", "settings": "설정·비용", 
 GUIDANCE = "하실 일|세요|[?？🟢🔴🟡🟠⚪]|<details|고칠 것|결정할 것"
 # GitHub이 본문에 남기는 각주 번호. 내용은 본문 맨 뒤에 있다.
 FOOTNOTE = '<sup><a href="#user-content-fn-1" id="user-content-fnref-1" data-footnote-ref="" aria-describedby="footnote-label">1</a></sup>'
+ME = "reviewer-1"  # 검증을 실행하는 GitHub 사용자
 ORDINARY = "src/main/java/com/covia/api/study/A.java"  # 자동 머지할 수 있는 파일
 PROTECTED = "src/main/java/com/covia/api/auth/A.java"  # 사람이 머지하는 파일
 
@@ -152,15 +153,17 @@ class SleepingClock:
 
 def verify(record):
     """PR 하나를 처음부터 끝까지 검증한다. GitHub과 Git만 대체하고, 남긴 상태와 댓글을 record에 넘긴다."""
+    body = source(describe())
+
     def run(*args, **kwargs):
         if args[:3] == ("gh", "repo", "view"):
             return "https://example.test/o/r"
         if args[:3] == ("gh", "pr", "view"):
-            return json.dumps({**PR, "title": "t", "body": source(describe()), "headRefOid": "abc",
+            return json.dumps({**PR, "title": "t", "body": body, "headRefOid": "abc",
                                "url": "https://example.test/o/r/pull/7"})
         if "markdown" in args:
-            return rendered(kwargs["input"])
-        if "--input" in args:
+            return rendered(args, kwargs.get("input"), body)
+        if sends_input(args):
             record("comment", json.loads(kwargs["input"])["body"])
         for arg in args:
             if arg.startswith("state="):
@@ -176,8 +179,16 @@ def source(html):
     return html and html.replace("<", "‹")
 
 
-def rendered(request):
-    return json.loads(request)["text"].replace("‹", "<")
+def sends_input(args):
+    """--input 바로 뒤에 -가 없으면 gh는 넘겨받은 내용을 보내지 않는다."""
+    return ("--input", "-") in zip(args, args[1:])
+
+
+def rendered(args, request, body):
+    """GitHub의 마크다운 변환 API. PR 본문의 원문을 gfm으로 보내야 변환한 HTML을 준다."""
+    if args[:3] != ("gh", "api", "markdown") or not sends_input(args) or json.loads(request) != {"text": body or "", "mode": "gfm"}:
+        raise AssertionError(f"본문 변환 요청이 틀림: {args} {request}")
+    return (body or "").replace("‹", "<")
 
 
 def describe(changes=None):
@@ -253,6 +264,15 @@ def field(text, name, result=""):
 
 def minors(text):
     return blocks(section(text, "### Minor 지적"))
+
+
+def important(text, name):
+    return [block for block in field(text, name) if block.startswith(("**[Blocker", "**[Major"))]
+
+
+def shorten(block):
+    """길이 제한으로 줄인 지적. 제목 줄, 구분, 위치만 남는다."""
+    return "\n".join(line for line in block.splitlines() if not re.match(r"\s*- \W*(?:영향|문제|제안)", line))
 
 
 def titles(found):
@@ -584,54 +604,76 @@ class CommentTest(unittest.TestCase):
         return [re.sub(r"^(\*\*\[[^]]+\]).*", r"\1", line) for line in lines], rows
 
     def test_long_comment_loses_the_least_important_first(self):
-        blockers = [finding(line=n, title=f"지적{n:02}", suggestion="끝까지") for n in range(25)]
         previous = comment(reviews(security=result(finding(title="직전 지적"), finding("major", title="직전 보통"))))
         shortened, long = "생략|줄였|줄임|제외", "긴 설명 " * 200
         # 먼저 줄이는 것부터 적는다. 글이 온전히 남았는지는 끝에 붙인 표시로 센다.
-        order = ("작음끝", "설명끝", "변경끝", "보통끝")
+        order = ("작음끝", "설명끝", "변경끝", "보통끝", "막음끝")
 
-        def written(huge=None):
+        def given(huge):
             """huge에 해당하는 글만 제한을 넘게 늘린다. 표에 싣는 내용은 늘리지 않는다."""
             def size(mark):
                 return (100, long) if mark == huge else (2, "")
 
-            minors, majors = ([finding(severity, title=severity, suggestion=text + mark)] * count for severity, mark, (count, text) in (
-                (severity, mark, size(mark)) for severity, mark in (("minor", order[0]), ("major", order[3]))))
+            found = []
+            for severity, mark in (("minor", order[0]), ("major", order[3]), ("blocker", order[4])):
+                count, text = size(mark)
+                found += [finding(severity, title=f"{severity}{n:02}", line=n, suggestion=text + mark) for n in range(count)]
             count, text = size(order[2])
             detail = size(order[1])[1] * 40 + order[1]
-            results = reviews(tests=result(*minors, *majors, *blockers, detail=detail, changes=[change(risk=text + order[2])] * count),
-                              security=None, design=result(changes=[change("settings")]), database=result(detail=detail),
-                              quality=result(changes=[change(change="먼저 적음")]))
-            text = comment(results, [PROTECTED], previous)
-            self.assertLessEqual(len(text), 65536)  # GitHub의 제한
-            expected = {"Blocker": 25, "Major": len(majors), "Minor": len(minors)}
-            self.assertEqual([str(n) for n in expected.values()], table(text, "### 분야별 요약")[4][2:5])
-            rows = [row[1] for row in table(text, "### 지적 사항")[1:]]
-            self.assertEqual({**expected, "Minor": 0}, {name: rows.count(name) for name in expected})
-            kept = [section(text, heading) for heading in ("### 주요 변경", "### 수동 머지 대상 파일")]
-            kept += [block for name in ("security", "tests") for block in field(text, name) if block.startswith("**[Blocker")]
-            return text, kept, {mark: text.partition("### 상세 설명")[2].count(mark) for mark in order}
+            return reviews(tests=result(*found, detail=detail, changes=[change(risk=text + order[2])] * count),
+                           security=None, design=result(changes=[change("settings")]), database=result(detail=detail),
+                           quality=result(changes=[change(change="먼저 적음")]))
 
-        whole, kept, counts = written()
-        self.assertEqual((28, {mark: 2 for mark in order}), (len(kept), counts))
-        self.assertNotRegex(whole, shortened)
-        for place, huge in enumerate(order):
+        for place, huge in enumerate((*order, None)):
             with self.subTest(huge):
-                text, *rest = written(huge)
-                self.assertEqual(kept, rest[0])
-                self.assertEqual([0] * place, [rest[1][mark] for mark in order[:place]], "덜 중요한 것이 남음")
-                self.assertLess(rest[1][huge], 2 if huge == order[1] else 100)
-                self.assertEqual([2] * (3 - place), [rest[1][mark] for mark in order[place + 1:]], "더 중요한 것을 줄임")
-                first = next(line for line in text.partition("### 상세 설명")[2].splitlines() if line)
-                self.assertRegex(first, shortened)
-                if huge != order[3]:
-                    self.assertIn("직전 보통", section(text, "#### 보안·인가 · 미완료"))
-                # 줄인 댓글에서도 다음 검증이 지적을 이어받는다.
-                left = [block for block in field(text, "tests") if block.startswith(("**[Blocker", "**[Major"))]
-                self.assertEqual(left, field(comment(reviews(tests=None), previous=text), "tests"))
+                results = given(huge)
+                text = comment(results, [PROTECTED], previous)
+                with mock.patch.object(review, "MAX_COMMENT", 10 ** 9):
+                    whole = comment(results, [PROTECTED], previous)
+                self.assertNotRegex(whole, shortened)
+                if huge is None:
+                    self.assertEqual(whole, text)
+                    continue
+                top, _, details = text.partition("### 상세 설명")
+                self.assertEqual(whole.partition("### 상세 설명")[0], top)
+                expected = {name: 100 if mark == huge else 2 for name, mark in (("Blocker", order[4]), ("Major", order[3]), ("Minor", order[0]))}
+                self.assertEqual([str(n) for n in expected.values()], table(text, "### 분야별 요약")[4][2:5])
+                rows = [row[1] for row in table(text, "### 지적 사항")[1:]]
+                self.assertEqual({**expected, "Minor": 0}, {name: rows.count(name) for name in expected})
+                self.assertRegex(next(line for line in details.splitlines() if line), shortened)
+
+                counts = {mark: details.count(mark) for mark in order}
+                self.assertEqual([0] * place, [counts[mark] for mark in order[:place]], "덜 중요한 것이 남음")
+                self.assertLess(counts[huge], 2 if huge == order[1] else 100)
+                self.assertEqual([2] * (4 - place), [counts[mark] for mark in order[place + 1:]], "더 중요한 것을 줄임")
+                self.assertLessEqual(len(text), 65536)  # GitHub의 제한
+                self.assertGreater(len(text), review.MAX_COMMENT - (len(long) * 41 if huge == order[1] else len(long) + 300), "필요 이상으로 줄임")
+
+                # 지적은 빠지지 않고, 뒤에 있는 것부터 짧아진다.
+                cut = {"**[Blocker": [], "**[Major": []}
+                for name in ("tests", "security"):  # 수정 필요가 미완료보다 앞이다.
+                    full, left = important(whole, name), important(text, name)
+                    self.assertEqual(titles(full), titles(left))
+                    for before, after in zip(full, left):
+                        self.assertIn(after, (before, shorten(before)))
+                        cut[before.partition("]")[0]].append(after != before)
+                self.assertEqual({key: sorted(value) for key, value in cut.items()}, cut)
+                self.assertEqual([huge in order[3:], huge == order[4]], [any(cut["**[Major"]), any(cut["**[Blocker"])])
+                self.assertEqual(1, text.count("직전 검증에서 남은 지적:"))
+
+                # 줄인 댓글에서도 다음 검증이 지적을 모두 이어받는다. 이미 짧은 지적은 다시 줄여도 그대로다.
+                later = comment(reviews(tests=None, security=None), previous=text)
+                for name in ("tests", "security"):
+                    self.assertEqual(important(text, name), field(later, name, "미완료"))
+                self.assertIn(" · 수동 머지 대상", later)
+                self.assertEqual([f"검증이 끝나지 않음 · 직전 지적 {n}건 남음" for n in (2, expected["Blocker"] + expected["Major"])],
+                                 [row[-1] for row in table(later, "### 분야별 요약")[3:5]])
+                self.assertEqual(later, comment(reviews(tests=None, security=None), previous=later))
+                self.assertEqual(important(text, "security"), important(comment(results, [PROTECTED], text), "security"))
 
     def test_too_many_blocking_findings_are_cut_with_a_note(self):
-        found = [finding(line=n, title=f"지적{n:03}", scenario="긴 설명 " * 200) for n in range(200)]
+        # 위치가 길어서 모두 짧게 줄여도 넘친다. 표에는 폴더를 뺀 이름이 실린다.
+        found = [finding(line=n, title=f"지적{n:03}", scenario="긴 설명 " * 200, file="a/" * 50 + "B.java") for n in range(200)]
         results = reviews(tests=result(*found, finding("minor"), changes=[change()]))
         text = comment(results, [PROTECTED])
         self.assertLessEqual(len(text), 65536)
@@ -640,7 +682,7 @@ class CommentTest(unittest.TestCase):
             return {line for line in written.splitlines() if re.search("생략|줄였|줄임|제외|잘[렸랐라린]", line)}
 
         # 덜 중요한 것만 줄인 댓글과 구별할 수 있어야 한다.
-        others = [comment(reviews(tests=result(*[finding(severity, scenario="긴 설명 " * 200)] * 100))) for severity in ("major", "minor")]
+        others = [comment(reviews(tests=result(*[finding(severity, scenario="긴 설명 " * 200)] * 100))) for severity in ("blocker", "major", "minor")]
         others.append(comment(reviews(tests=result(detail="설명 " * 40000))))
         self.assertTrue(notes(text) - set().union(*map(notes, others)))
         self.assertEqual(200, int(table(text, "### 분야별 요약")[4][2]))
@@ -959,35 +1001,42 @@ class RecordingTest(unittest.TestCase):
     """댓글과 상태가 어떤 순서로 기록되는지 외부 명령을 대체해 확인한다."""
 
     def execute(self, results, heads=("abc", "abc"), bodies=None, comment_fails=False, later=None, repository=None,
-                previous=None, render_fails=False):
-        """repository: Git 명령을 실제로 실행할 폴더. 없으면 바뀐 파일이 없는 것처럼 답한다. previous: 이미 있는 검증 댓글."""
+                old=(), render_fails=False):
+        """repository: Git 명령을 실제로 실행할 폴더. 없으면 바뀐 파일이 없는 것처럼 답한다. old: PR에 이미 있는 댓글의
+        (번호, 작성자, 본문). self.edited에는 고쳐 쓴 댓글의 번호가 남고, 새로 썼으면 None이다."""
         self.events, heads, bodies = [], list(heads), [source(body) for body in bodies or [describe()] * 2]
         self.inspect, real = mock.Mock(return_value=results), review.run
 
         def run(*args, **kwargs):
             if args[0] == "git" and repository:
                 return real(*args, **{**kwargs, "cwd": repository})
-            text = " ".join(args)
+            text, path = " ".join(args), next((arg for arg in args if arg.startswith("repos/")), "")
             if "/statuses/" in text:
                 self.assertIn("target_url=https://example.test/o/r/pull/7", args)
                 self.events.append(next(a for a in args if a.startswith("state=")).removeprefix("state="))
                 self.description = next(a for a in args if a.startswith("description="))
             elif args[:3] == ("gh", "pr", "view"):
                 change = later or {} if len(heads) == 1 else {}
-                return json.dumps({**PR, **change, "title": "t", "body": bodies.pop(0), "headRefOid": heads.pop(0),
+                self.body = bodies.pop(0)
+                return json.dumps({**PR, **change, "title": "t", "body": self.body, "headRefOid": heads.pop(0),
                                    "url": "https://example.test/o/r/pull/7"})
             elif "markdown" in args:
                 if render_fails:
                     raise review.Stop("변환 실패")
-                self.assertEqual("gh api", " ".join(args[:2]))
-                return rendered(kwargs["input"])
-            elif "--input" in args:
+                return rendered(args, kwargs.get("input"), self.body)
+            elif args[:3] == ("gh", "api", "user"):
+                return ME
+            elif sends_input(args):
                 if comment_fails:
                     raise review.Stop("댓글 실패")
+                edited = re.fullmatch(r"repos/o/r/issues/comments/(\d+)", path)
+                self.assertEqual(bool(edited), "PATCH" in args)
+                self.assertTrue(edited or path == "repos/o/r/issues/7/comments", path)
+                self.edited = edited and int(edited[1])
                 self.events.append("comment")
                 self.comment = json.loads(kwargs["input"])["body"]
-            elif "/comments" in text and previous:
-                return json.dumps({"id": 1, "body": previous, "login": ""})
+            elif path == "repos/o/r/issues/7/comments":
+                return "\n".join(json.dumps(dict(zip(("id", "login", "body"), item))) for item in old)
             return ""
 
         with mock.patch.multiple(review, run=run, merge_commit=lambda *_: "HEAD", inspect=self.inspect), \
@@ -1021,10 +1070,23 @@ class RecordingTest(unittest.TestCase):
             self.execute(reviews(security=data))
             self.assertNotIn(merge.AI_HUMAN, self.description)
 
-    def test_findings_in_the_existing_comment_survive_an_incomplete_review(self):
-        self.assertEqual(2, self.execute(reviews(tests=None), previous=comment(reviews(tests=result(finding(title="남은 지적"))))))
-        self.assertIn("남은 지적", self.comment)
-        self.assertIn("남은 지적", self.inspect.call_args[0][2], "검증자에게 직전 결과를 넘기지 않음")
+    def test_only_the_review_comment_of_the_current_user_is_continued(self):
+        def written(title):
+            return comment(reviews(tests=result(finding(title=title))))
+
+        others = [(11, "someone", written("남의 지적")), (12, ME, f"인용: {written('인용한 지적')}")]
+        mine = (13, ME, written("남은 지적"))
+        for old in ([*others, mine], [mine, *others], [others[1], mine, others[0]]):
+            with self.subTest([number for number, *_ in old]):
+                self.assertEqual(2, self.execute(reviews(tests=None), old=old))
+                self.assertEqual(mine[2], self.inspect.call_args[0][2], "검증자에게 넘긴 직전 결과가 틀림")
+                self.assertEqual(["**[Blocker] 남은 지적**"], titles(field(self.comment, "tests", "미완료")))
+                self.assertEqual(13, self.edited)
+        for old in (others, []):
+            self.assertEqual(2, self.execute(reviews(tests=None), old=old))
+            self.assertFalse(self.inspect.call_args[0][2])
+            self.assertEqual([], field(self.comment, "tests", "미완료"))
+            self.assertIsNone(self.edited)
 
     def test_changed_files_include_the_old_name_of_a_moved_file(self):
         moved, korean = PROTECTED, "src/test/java/com/covia/api/화상Test.java"
