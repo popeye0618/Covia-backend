@@ -18,7 +18,11 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from html import escape
 from pathlib import Path
+from urllib.parse import quote
+
+import merge
 
 CONTEXT = "ai-review"
 MARKER = "<!-- covia-ai-review -->"
@@ -31,14 +35,24 @@ NAMES = {"quality": "코드 품질", "correctness": "정확성·동시성", "sec
          "tests": "테스트", "design": "설계·API", "database": "DB"}
 HUMAN = "통과 · 사람 확인 필요"  # merge.py가 이 문구를 보고 자동 머지를 멈춘다.
 
+SECTIONS = ("한 줄 요약", "달라지는 점", "결정할 것", "되돌리는 방법", "확인한 것", "확인하지 못한 것")
+OWNERS = {"access": "security", "data": "database", "settings": "design", "gate": "security"}
+
+
+def object_schema(fields):
+    return {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
+
+
+QUESTION = {"kind": {"type": "string", "enum": list(OWNERS)},
+            "question": {"type": "string"}, "risk": {"type": "string"},
+            "file": {"type": "string"}, "line": {"type": "integer"}}
 FINDING = {"severity": {"type": "string", "enum": ["blocking", "advisory"]},
            "file": {"type": "string"}, "line": {"type": "integer"}, "title": {"type": "string"},
-           "scenario": {"type": "string"}, "suggestion": {"type": "string"}}
-SCHEMA = {"type": "object", "additionalProperties": False, "required": ["summary", "needs_human", "findings"],
-          "properties": {"summary": {"type": "string"}, "needs_human": {"type": "string"},
-                         "findings": {"type": "array", "items": {
-                             "type": "object", "additionalProperties": False,
-                             "required": list(FINDING), "properties": FINDING}}}}
+           "scenario": {"type": "string"}, "suggestion": {"type": "string"},
+           "impact": {"type": "string"}, "repeated": {"type": "boolean"}}
+SCHEMA = object_schema({"summary": {"type": "string"},
+                        "needs_human": {"type": "array", "items": object_schema(QUESTION)},
+                        "findings": {"type": "array", "items": object_schema(FINDING)}})
 
 
 class Stop(Exception):
@@ -49,7 +63,7 @@ def run(*args, **kwargs):
     done = subprocess.run(args, capture_output=True, text=True, **kwargs)
     if done.returncode:
         raise Stop(f"{' '.join(args[:3])} 실패: {done.stderr.strip()[:500]}")
-    return done.stdout.strip()
+    return done.stdout if "-z" in args else done.stdout.strip()
 
 
 def check_pr(pr):
@@ -60,58 +74,246 @@ def check_pr(pr):
         raise Stop("main을 대상으로 열린, 초안이 아닌 PR만 검증합니다.")
 
 
+def pr_sections(body):
+    text = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.S)
+    sections = {name: [] for name in SECTIONS}
+    current = None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            current = sections.get(line[3:].strip())
+        elif line.lstrip().startswith("<details"):
+            current = None
+        elif current is not None:
+            current.append(line)
+    return {name: "\n".join(lines).strip() for name, lines in sections.items()}
+
+
+def check_description(body):
+    missing = [name for name, text in pr_sections(body).items() if not text]
+    if missing:
+        raise Stop("PR 본문에서 다음 항목을 채워 주세요. " + ", ".join(missing))
+
+
 def parse(text):
     data = json.loads(text)
-    if not isinstance(data["summary"], str) or not isinstance(data["needs_human"], str) \
-            or not isinstance(data["findings"], list):
+    if not isinstance(data, dict) or data.keys() != SCHEMA["properties"].keys():
         raise ValueError("결과 형식 오류")
-    for finding in data["findings"]:
-        if finding["severity"] not in ("blocking", "advisory") or type(finding["line"]) is not int \
-                or any(not isinstance(finding[key], str) for key in FINDING if key != "line"):
-            raise ValueError("지적 형식 오류")
+    if not isinstance(data["summary"], str):
+        raise ValueError("결과 형식 오류")
+    types = {"string": str, "integer": int, "boolean": bool}
+    for key, fields in (("needs_human", QUESTION), ("findings", FINDING)):
+        if not isinstance(data[key], list):
+            raise ValueError("결과 형식 오류")
+        for item in data[key]:
+            if not isinstance(item, dict) or item.keys() != fields.keys():
+                raise ValueError("항목 형식 오류")
+            for name, field in fields.items():
+                value = item[name]
+                if type(value) is not types[field["type"]] or ("enum" in field and value not in field["enum"]):
+                    raise ValueError("항목 값 오류")
     return data
 
 
+def safe_text(text):
+    return escape(text, quote=False).replace("@", "@\u200b")
+
+
 def one_line(text):
-    # 멘션 알림과 HTML 주석이 댓글에 섞이지 않게 한다.
-    return re.sub(r"\s+", " ", str(text)).replace("@", "@\u200b").replace("<!--", "&lt;!--").strip()
+    return safe_text(" ".join(text.split()))
 
 
-def render(results, sha, repo_url):
-    """results: {검증자: 결과 dict 또는 None(결과 없음)}. (상태, 사람 확인 여부, 댓글 본문)을 반환한다."""
-    missing, blocking, advisory, summaries, human = [], [], [], [], []
-    for reviewer, data in results.items():
-        name = NAMES[reviewer]
+def pr_text(text):
+    lines = []
+    for line in text[:3000].splitlines():
+        line = line.strip()
+        # 목록 안에서도 제목이나 코드 블록이 시작될 수 있다.
+        content = re.sub(r"^(?:(?:[-*+]|\d+[.)])\s+)+", "", line)
+        if content.startswith(("#", "```", "~~~")) or re.fullmatch(r"[-=*_ \t]+", content):
+            line = "\\" + line
+        lines.append(safe_text(line))
+    if len(text) > 3000:
+        lines.append("나머지 내용은 PR 본문에서 확인해 주세요.")
+    return "\n".join(lines)
+
+
+def optional_text(text):
+    return "" if re.fullmatch(r"(?:[-*+]\s+)?없음\.?", text) else pr_text(text)
+
+
+def code_link(item, base):
+    path, line = item["file"], item["line"]
+    return f"[`{one_line(path)}:{line}`]({base}/{quote(path)}#L{line})"
+
+
+def simple_document(name):
+    return (name.endswith(".md") and not name.startswith(".github/")
+            and Path(name).name not in ("AGENTS.md", "CLAUDE.md"))
+
+
+def verdict(missing, blocking, human, paths_only, documents):
+    if missing:
+        return "error", "⚪ 다시 검증 필요", "지금 하실 일은 없습니다. 개발 AI가 검증을 다시 실행해야 합니다."
+    if any(f["repeated"] for _, f in blocking):
+        return "failure", "🟠 결정 필요", "반복된 지적이 맞는지 판단해 개발 AI에게 알려 주세요."
+    if blocking:
+        return "failure", "🔴 수정 중", "지금 하실 일은 없습니다. 개발 AI가 문제를 고친 뒤 다시 검증합니다."
+    if not human:
+        return "success", "🟢 자동 머지", "따로 하실 일은 없습니다. GitHub 검사를 모두 통과하면 자동으로 머지됩니다."
+
+    action = "아래 내용을 확인해 주세요."
+    if paths_only:
+        action = ("PR 설명이 의도와 맞는지 확인해 주세요." if documents else
+                  "무엇이 바뀌었는지 개발 AI에게 확인해 주세요.")
+    return "success", "🟡 확인 후 머지", (
+        action + " 문제가 없으면 GitHub 검사를 모두 통과한 뒤 머지해 주세요. 문제가 있으면 개발 AI에게 알려 주세요.")
+
+
+def select_questions(questions):
+    groups = {}
+    for reviewer, question in questions:
+        groups.setdefault(question["kind"], []).append((reviewer, question))
+    selected, others = [], []
+    for kind, group in groups.items():
+        index = next((i for i, (reviewer, _) in enumerate(group) if reviewer == OWNERS[kind]), 0)
+        selected.append(group.pop(index))
+        others.extend(group)
+    return selected, others
+
+
+def question_list(questions, base):
+    return "\n".join(f"- {one_line(q['question'])}\n"
+                     f"  - 문제가 되면: {one_line(q['risk'])}\n"
+                     f"  - {code_link(q, base)} · {NAMES[reviewer]}" for reviewer, q in questions)
+
+
+def problems(blocking):
+    groups = {}
+    for reviewer, finding in blocking:
+        key = finding["file"], finding["line"]
+        groups.setdefault(key, []).append((reviewer, finding))
+
+    def repeated(group):
+        return any(f["repeated"] for _, f in group)
+
+    lines = [f"### 고칠 문제 {len(groups)}개", ""]
+    for group in sorted(groups.values(), key=repeated, reverse=True)[:20]:
+        names = ", ".join(dict.fromkeys(NAMES[r] for r, _ in group))
+        impacts = " ".join(dict.fromkeys(one_line(f["impact"]) for _, f in group))
+        prefix = "(반복) " if repeated(group) else ""
+        lines.append(f"- {prefix}{impacts} · {names}")
+    if len(groups) > 20:
+        lines.append(f"- 그 외 {len(groups) - 20}개")
+    return "\n".join(lines)
+
+
+def finding_list(heading, findings, base):
+    lines = [f"### {heading} ({len(findings)})", ""]
+    for reviewer, f in findings:
+        lines.append(f"- **{one_line(f['title'])}** · {NAMES[reviewer]} · {code_link(f, base)}\n"
+                     f"  - 영향: {one_line(f['impact'])}\n"
+                     f"  - 문제: {one_line(f['scenario'])}\n"
+                     f"  - 제안: {one_line(f['suggestion'])}")
+    return "\n".join(lines)
+
+
+def previous_problems(previous):
+    lines = []
+    copying = False
+    for line in (previous or "").splitlines():
+        if re.match(r"\s*(?:#{1,6}\s|</?details\b|기준 커밋)", line):
+            copying = bool(re.fullmatch(r"### (?:직전 검증의 )?머지 전 수정(?: \(\d+\))?\s*", line))
+        elif copying:
+            lines.append(line)
+    return "\n".join(lines).strip("\n")
+
+
+def technical_details(blocking, carried, questions, protected, advisory, summaries, base):
+    sections = []
+    if blocking:
+        sections.append(finding_list("머지 전 수정", blocking, base))
+    if carried:
+        sections.append("### 직전 검증의 머지 전 수정\n\n" + carried)
+    if questions:
+        sections.append("### 다른 확인 질문\n\n" + question_list(questions, base))
+    if protected:
+        sections.append("### 사람이 머지해야 하는 파일\n\n" + merge.file_list(protected, 50))
+    if advisory:
+        sections.append(finding_list("참고 의견", advisory, base))
+    if summaries:
+        sections.append("### 검증 요약\n\n" + "\n".join(summaries))
+    return "\n\n".join(sections)
+
+
+def format_comment(intro, focus, unchecked, details, sha):
+    start = MARKER + "\n" + "\n\n".join(intro) + "\n\n"
+    fold = "<details><summary>기술 상세</summary>\n\n"
+    if unchecked:
+        fold = f"### 확인하지 못한 것\n\n{unchecked}\n\n" + fold
+    end = f"\n\n기준 커밋 `{sha[:7]}` · Codex\n\n</details>"
+    available = MAX_COMMENT - len(start) - len(fold) - len(end)
+    note = "\n\n…(일부 내용 생략)"
+    if focus:
+        focus += "\n\n"
+    if len(focus) > available:
+        focus = focus[:available - len(note) - 2] + note + "\n\n"
+    available -= len(focus)
+    if len(details) > available:
+        details = details[:available - len(note)].rsplit("\n", 1)[0] + note if available > len(note) else ""
+    return start + focus + fold + details + end
+
+
+def collect_results(results):
+    missing, blocking, advisory, questions, summaries = [], [], [], [], []
+    for reviewer, name in NAMES.items():
+        if results and reviewer not in results:
+            continue
+        data = results.get(reviewer)
         if data is None:
-            missing.append(f"- {name} 검증이 끝나지 않음")
+            missing.append(name)
             continue
         summaries.append(f"- **{name}:** {one_line(data['summary'])}")
-        if data["needs_human"].strip():
-            human.append(f"- {one_line(data['needs_human'])} · {name}")
-        for f in data["findings"]:
-            link = f"{repo_url}/blob/{sha}/{f['file']}#L{f['line']}"
-            (blocking if f["severity"] == "blocking" else advisory).append(
-                f"- **{one_line(f['title'])}** · {name}\n"
-                f"  [`{f['file']}:{f['line']}`]({link})\n"
-                f"  - 문제: {one_line(f['scenario'])}\n"
-                f"  - 제안: {one_line(f['suggestion'])}\n")
+        questions.extend((reviewer, q) for q in data["needs_human"])
+        for finding in data["findings"]:
+            target = blocking if finding["severity"] == "blocking" else advisory
+            target.append((reviewer, finding))
+    return missing, blocking, advisory, questions, summaries
 
-    state = "error" if missing or not results else "failure" if blocking else "success"
-    title = {"success": "## ✅ AI 검증 통과", "failure": "## ❌ 수정 필요", "error": "## ⚠️ 검증 미완료"}[state]
-    lines = [MARKER, title, f"기준 커밋 `{sha[:7]}` · Codex", ""]
+
+def render(results, sha, repo_url, pr_body, files, previous):
+    """(상태, 사람 확인 여부, 댓글 본문)을 반환한다."""
+    sections = pr_sections(pr_body)
+    decision = optional_text(sections["결정할 것"])
+    unchecked = optional_text(sections["확인하지 못한 것"])
+    protected = merge.needs_human({"filename": name} for name in files)
+    base = f"{repo_url}/blob/{sha}"
+    missing, blocking, advisory, questions, summaries = collect_results(results)
+
+    human = bool(decision or questions or protected)
+    paths_only = bool(protected) and not (decision or questions)
+    documents = paths_only and all(simple_document(name) for name in files)
+    state, title, action = verdict(missing, blocking, human, paths_only, documents)
+    intro = [f"## {title}", pr_text(sections["한 줄 요약"]), f"**하실 일:** {action}"]
+    focus = ""
     if missing:
-        lines += [*missing, ""]
-    if blocking:
-        lines += [f"### 머지 전 수정 ({len(blocking)})", *blocking]
-    if human:
-        lines += ["### 사람이 확인하고 머지할 이유", *human, ""]
-    if advisory:
-        lines += [f"<details><summary>참고 의견 {len(advisory)}개 (머지를 막지 않음)</summary>", "",
-                  *advisory, "</details>", ""]
-    if summaries:
-        lines += ["### 검증 요약", *summaries]
-    body = "\n".join(lines)
-    return state, bool(human), body if len(body) <= MAX_COMMENT else body[:MAX_COMMENT] + "\n\n…(생략됨)"
+        focus = "검증을 마치지 못한 분야는 " + ", ".join(missing) + "입니다."
+    elif blocking:
+        focus = problems(blocking)
+    elif human:
+        if decision:
+            intro.append("### 결정할 것\n\n" + decision)
+        if questions:
+            selected, questions = select_questions(questions)
+            focus = f"### 확인할 것 {len(selected)}개\n\n" + question_list(selected, base)
+            if questions:
+                focus += f"\n\n기술 상세에 다른 질문이 {len(questions)}개 더 있습니다."
+        elif paths_only:
+            intro.append("문서만 바뀌어 코드를 볼 필요가 없습니다." if documents else
+                         "아래 파일은 직접 확인이 필요하지만 검증자가 질문을 남기지 않았습니다.")
+            focus = merge.file_list(protected, 10)
+
+    carried = previous_problems(previous) if missing else ""
+    details = technical_details(blocking, carried, questions, protected, advisory, summaries, base)
+    return state, state == "success" and human, format_comment(intro, focus, unchecked, details, sha)
 
 
 def merge_commit(number, head):
@@ -222,13 +424,18 @@ def review(number, repo_url):
 
     status("pending", "Codex 검증 중")
     try:
+        check_description(pr["body"])
         me = run("gh", "api", "user", "-q", ".login")
         found = [json.loads(line) for line in run(
             "gh", "api", "--paginate", f"{api}/issues/{number}/comments",
             "--jq", ".[] | {id, body, login: .user.login}").splitlines()]
         comment = next((c for c in found if c["login"] == me and c["body"].startswith(MARKER)), None)
-        results = inspect(pr, merge_commit(number, sha), comment and comment["body"])
-        state, human, body = render(results, sha, repo_url)
+        previous = comment and comment["body"]
+        commit = merge_commit(number, sha)
+        paths = run("git", "diff", "--name-only", "--no-renames", "-z", f"{commit}^1", commit)
+        files = paths.rstrip("\0").split("\0") if paths else []
+        results = inspect(pr, commit, previous)
+        state, human, body = render(results, sha, repo_url, pr["body"], files, previous)
         now = json.loads(run("gh", "pr", "view", number, "--json", fields))
         check_pr(now)
         if any(now[key] != pr[key] for key in ("headRefOid", "title", "body")):
