@@ -56,6 +56,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -425,7 +426,8 @@ class StudySessionIntegrationTest {
         fails(() -> reserve(waiting, session, UUID.randomUUID()), SessionErrorCode.ROOM_FULL);
         db.update("update session_entry_seats set expires_at=utc_timestamp(6) where session_id=? and user_id=?",
                 session, member);
-        assertThat(liveEntry.confirmReservation(member, study, session, pending.reservationId(), JOINED_AT_MS)).isFalse();
+        long joinedAfterExpiry = Instant.now().plusSeconds(1).toEpochMilli();
+        assertThat(liveEntry.confirmReservation(member, study, session, pending.reservationId(), joinedAfterExpiry)).isFalse();
         var acquired = reserve(waiting, session, UUID.randomUUID());
         assertThat(liveEntry.releaseReservation(member, session, pending.reservationId(), JOINED_AT_MS)).isFalse();
         assertThat(liveEntry.confirmReservation(waiting, study, session, acquired.reservationId(), JOINED_AT_MS)).isTrue();
