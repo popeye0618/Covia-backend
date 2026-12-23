@@ -52,9 +52,9 @@ class PathTest(unittest.TestCase):
 class MergeTest(unittest.TestCase):
     def execute(self, ci="success", ai="success", files=(API + "study/A.java",), count=None, merge_fails=False,
                 description="통과", url=f"https://github.com/{REPO}/pull/7", later=None, runs=None, old=(),
-                branch=BRANCH, remote=SHA, delete_fails=None, stuck=False, **pull):
+                branch=BRANCH, remote=SHA, delete_fails=None, stuck=False, post_fails=False, **pull):
         """remote: 머지 직후 원격 브랜치의 커밋. None이면 이미 삭제됐다. self.requests에는 브랜치에 닿은 요청이 남는다.
-        old: PR에 이미 있는 댓글. stuck: 댓글을 지우지 못한다. self.left에는 끝난 뒤의 댓글이 남는다."""
+        old: PR에 이미 있는 댓글. stuck: 댓글을 지우지 못한다. post_fails: 댓글을 쓰지 못한다. self.left에는 끝난 뒤의 댓글이 남는다."""
         self.calls, self.comments, self.requests, self.remote = [], [], [], SHA
         self.left, self.deleted = list(old), []
         info = {"number": 7, "state": "open", "draft": False,
@@ -75,7 +75,7 @@ class MergeTest(unittest.TestCase):
             if "graphql" in args:
                 return self.update_refs(args, delete_fails)
             if f"repos/{REPO}/issues/" in path:
-                return self.issue_comments(args, path, kwargs.get("input"), stuck)
+                return self.issue_comments(args, path, kwargs.get("input"), stuck, post_fails)
             # 커밋 확인과 삭제가 나뉘는 REST는 쓰지 않는다.
             if "DELETE" in " ".join(args) or re.match(rf"repos/{REPO}/(git/|branches/|commits/(?!{SHA}/status$))", path):
                 self.requests.append(path)
@@ -99,7 +99,7 @@ class MergeTest(unittest.TestCase):
                 contextlib.redirect_stdout(self.shown), contextlib.redirect_stderr(self.shown):
             return merge.main(REPO, SHA)
 
-    def issue_comments(self, args, path, text, stuck):
+    def issue_comments(self, args, path, text, stuck, post_fails):
         """GitHub의 댓글 API. 목록은 모든 댓글에서 --jq가 고른 필드를 한 줄에 하나씩 준다. 지울 댓글은 Python에서 고른다."""
         if "DELETE" in args:
             self.assertRegex(path, rf"^repos/{REPO}/issues/comments/\d+$")
@@ -110,6 +110,8 @@ class MergeTest(unittest.TestCase):
             return ""
         if text:
             self.assertEqual(f"repos/{REPO}/issues/7/comments", path, "수정하면 알림이 가지 않는다")
+            if post_fails:
+                raise RuntimeError("gh api: 댓글을 쓰지 못함")
             body = json.loads(text)["body"]
             self.comments.append((args, body))
             self.left.append(existing(99, body))
@@ -200,8 +202,7 @@ class MergeTest(unittest.TestCase):
     def test_hands_protected_or_incomplete_changes_to_a_human(self):
         files = (API + "study/A.java", "build.gradle")
         for options, words in (({"files": files}, ["`build.gradle`"]), ({"count": 3001}, ["모두 확인하지 못"]),
-                               ({"files": files, "description": review.HUMAN}, 
-                                ["AI 검증 댓글", "주요 변경", "수동 머지 대상 파일"])):
+                               ({"files": files, "description": review.HUMAN}, ["수동 머지 사유는 AI 검증 댓글에 있습니다."])):
             with self.subTest(options):
                 self.assertEqual("사람 확인", self.execute(**options))
                 self.assertFalse(self.merged())
@@ -252,6 +253,12 @@ class MergeTest(unittest.TestCase):
             with self.subTest(name):
                 line = next(item for item in merge.file_list([name]).splitlines() if item.startswith("- "))
                 self.assertRegex(line, r"^- (`+)(?!`)(?:(?!\1).)+(?<!`)\1$")
+
+    def test_previous_notice_stays_when_the_new_one_cannot_be_written(self):
+        old = [existing(11, f"{merge.MARKER}\n이전")]
+        with self.assertRaisesRegex(RuntimeError, "쓰지 못함"):
+            self.execute(files=("build.gradle",), old=old, post_fails=True)
+        self.assertEqual((old, []), (self.left, self.deleted))
 
     def test_undeletable_notice_does_not_change_the_result(self):
         old = [existing(11, f"{merge.MARKER}\n이전"), existing(12, f"{merge.MARKER}\n이전")]

@@ -925,19 +925,25 @@ class RecordingTest(unittest.TestCase):
         self.assertEqual(set(missing), {name for name in SECTIONS if name in str(stopped.exception)})
 
     def test_incomplete_description_is_refused_before_the_review(self):
-        template = "\n\n".join(f"<h2>{name}</h2>" for name in re.findall("^## (.+)$", TEMPLATE.read_text(encoding="utf-8"), re.M))
+        names = re.findall("^## (.+)$", TEMPLATE.read_text(encoding="utf-8"), re.M)
+        template = "\n\n".join(f"<h2>{name}</h2>" for name in names)
         for body in (None, "", template, f"<details>\n<summary>예시</summary>\n{describe()}\n</details>"):
             with self.subTest(body):
                 self.assert_refused(body, *SECTIONS)
         self.assert_refused(describe({"개발 AI가 정한 것": None, "확인한 것": ""}), "개발 AI가 정한 것", "확인한 것")
         self.assert_refused(describe().replace("<h2>변경 사항</h2>", "<h3>변경 사항</h3>"), "변경 사항")
-        # 인용문과 목록 안의 제목은 PR의 항목이 아니다.
-        for inside in ("<blockquote>\n{}\n</blockquote>", "<ul>\n<li>\n{}</li>\n</ul>", "<ol>\n<li>\n{}</li>\n</ol>"):
+        # 다른 요소 안의 제목은 PR의 항목이 아니다.
+        for inside in ("<blockquote>\n{}\n</blockquote>", "<ul>\n<li>\n{}</li>\n</ul>", "<ol>\n<li>\n{}</li>\n</ol>",
+                       "<table><tbody><tr><td>\n{}\n</td></tr></tbody></table>", "<section>\n{}\n</section>", "<other>{}</other>"):
             with self.subTest(inside):
                 self.assert_refused(inside.format(describe()), *SECTIONS)
         # 코드 블록 안의 제목은 글자다.
         self.assert_refused(describe({"되돌리는 방법": '<pre class="notranslate">## <span>확인한 것</span>\n통과</pre>', "확인한 것": None}),
                             "확인한 것")
+        # GitHub은 다른 항목에 단 각주도 본문 맨 뒤로 옮긴다.
+        footnotes = ('<section data-footnotes="" class="footnotes"><h2 id="footnote-label" class="sr-only">Footnotes</h2>\n'
+                     '<ol>\n<li>\n<p>환경 <a href="#x">↩</a></p>\n</li>\n</ol>\n</section>')
+        self.assert_refused(describe({"확인하지 못한 것": footnotes}), "확인하지 못한 것")
         for empty in ("<ol>\n<li></li>\n<li></li>\n</ol>", "<br>\n<p></p>", "<p>\u00a0&nbsp;</p>", "<hr>", "<pre><code>\n</code></pre>",
                       "<h3>테스트</h3>", "<h1>다른 제목</h1>\n<p>글</p>", "<details>\n<summary>Details</summary>\n\n</details>"):
             with self.subTest(empty):
@@ -948,13 +954,16 @@ class RecordingTest(unittest.TestCase):
                                          r'<a class="anchor" href="#x"><svg><path></path></svg></a></div>', describe())
         reordered = "<p>머리말</p>" + "".join(f"<h2>{name}</h2><p>{text}</p>" for name, text in [("배경", ""), *reversed(SECTIONS.items())])
         after = f"<details>\n<summary>접음</summary>\n<details><summary>안</summary></details>\n<h2>요약</h2>\n</details>\n{describe()}"
+        template = "".join(f"<h2>{name}</h2><p>없음</p>" for name in re.findall("^## (.+)$", TEMPLATE.read_text(encoding="utf-8"), re.M))
         written = [describe({"확인한 것": text}) for text in (
             '<ul>\n<li>\n<div class="highlight"><pre class="notranslate">./gradlew <span>test</span></pre></div>\n</li>\n</ul>',
             "<details>\n<summary>로그</summary>\n<p>통과</p>\n</details>", "<h3>테스트</h3>\n<table><tr><td>64</td></tr></table>",
             '<p><code class="notranslate">&lt;details&gt;</code></p>', '<p><a href="x"><img src="x" alt=""></a></p>',
             "<blockquote>\n<h2>검증 결과: 수정 필요</h2>\n</blockquote>\n<p>확인하지 못함</p>",
+            '<div align="center"><img src="x"><br></div><table><tbody><tr><td>\n<h2>전</h2>\n<p>200</p>\n</td></tr></tbody></table>',
+            "<p>줄<br>바꿈</p><hr><ul><li><input type='checkbox'> 글</li></ul>",
             "<ul>\n<li>\n<h1>제목</h1>\n</li>\n</ul>\n<p>글</p>", "<blockquote>\n<h2>결과</h2>\n<p>통과</p>\n</blockquote>")]
-        for body in (describe(), linked, reordered, after, *written,
+        for body in (describe(), template, linked, reordered, after, *written,
                      describe().replace("개발 AI가 정한 것", "개발 <code>AI</code>가 정한 것")):
             with self.subTest(body):
                 self.assertEqual(0, self.execute(reviews(), bodies=[body, body]))
