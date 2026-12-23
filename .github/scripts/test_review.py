@@ -6,7 +6,9 @@ import os
 import platform
 import re
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,12 +25,14 @@ PR = {"isCrossRepository": False, "state": "OPEN", "isDraft": False, "baseRefNam
 
 
 # 실제 프로세스로 실행되는 가짜 codex. 같은 폴더의 plan.json에 적힌 대로 움직이고 받은 입력을 seen/에 남긴다.
-# 테스트 대상이 끝내지 못해도 스스로 끝난다. 정상 결과를 남기고 끝나므로 제한을 지키지 않은 구현은 통과하지 못한다.
+# holds면 seen/release가 생길 때까지 기다린다. LIMIT초가 지나면 정상 결과를 남기고 스스로 끝나므로, 끝내지 않고
+# 기다리기만 한 구현은 멈추지 않고 실패한다. LIMIT는 무한 대기를 막는 상한일 뿐이다.
+LIMIT = 8
 FAKE_CODEX = """#!{python}
 import json, os, re, signal, sys, time
 from pathlib import Path
 
-signal.alarm(6)
+signal.alarm({limit} * 2)
 home = Path(__file__).parent
 seen = home / "seen"
 prompt = sys.stdin.read()
@@ -45,13 +49,12 @@ def leave(name, value):
 print(plan["says"], flush=True)
 print(plan["says"], file=sys.stderr, flush=True)
 leave(reviewer + ".started", {{"pid": os.getpid(), "argv": sys.argv[1:], "env": dict(os.environ), "prompt": prompt}})
-end = time.monotonic() + plan["seconds"]
-while time.monotonic() < end:
+end = time.monotonic() + {limit}
+while plan["holds"] and not (seen / "release").exists() and time.monotonic() < end:
     if not Path(__file__).exists():
         os._exit(1)
     time.sleep(0.02)
 if plan["needs_caffeinate"]:
-    end = time.monotonic() + 1
     while not (seen / "caffeinate").exists() and time.monotonic() < end:
         time.sleep(0.02)
     if not (seen / "caffeinate").exists() or (seen / "caffeinate.ended").exists():
@@ -60,17 +63,40 @@ Path(sys.argv[sys.argv.index("-o") + 1]).write_text(plan["result"], encoding="ut
 leave(reviewer + ".finished", time.time())
 sys.exit(plan["exit"])
 """
-# 실제 caffeinate -w처럼 검증하는 프로세스보다 먼저 끝나지 않는다. 테스트 폴더가 지워지거나 3초쯤 지나면 끝난다.
+# 실제 caffeinate -w처럼 검증하는 프로세스보다 먼저 끝나지 않는다. 테스트 폴더가 지워지거나 LIMIT초쯤 지나면 끝난다.
 FAKE_CAFFEINATE = """#!/bin/sh
 cd "{home}" || exit 1
 printf '%s\\n' "$@" > seen/caffeinate.tmp
 /bin/mv seen/caffeinate.tmp seen/caffeinate
 n=0
-while [ -e codex ] && [ $n -lt 60 ]; do /bin/sleep 0.05; n=$((n + 1)); done
+while [ -e codex ] && [ $n -lt {ticks} ]; do /bin/sleep 0.05; n=$((n + 1)); done
 [ -e codex ] && : > seen/caffeinate.ended
 exit 0
 """
 LEAK = "LEAKED-FILE-CONTENT"
+# 별도 프로세스에서 검증하고, 끝난 뒤 회수하지 않은 에이전트를 기록한다. 인자는 기록 파일과 seen 폴더다.
+INTERRUPTED = """
+import json, os, signal, sys
+from pathlib import Path
+import test_review
+
+def record(kind, value):
+    with open(sys.argv[1], "a", encoding="utf-8") as events:
+        print(json.dumps([kind, value]), file=events)
+
+# 백그라운드로 실행한 셸에서 물려받은 SIGINT 무시를 되돌린다.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+try:
+    code = test_review.verify(record)
+finally:
+    for started in Path(sys.argv[2]).glob("*.started"):
+        try:
+            os.waitpid(json.loads(started.read_text())["pid"], os.WNOHANG)
+            record("left", started.stem)
+        except ChildProcessError:
+            pass
+sys.exit(code)
+"""
 
 
 def executable(path, text, mode=0o755):
@@ -80,26 +106,57 @@ def executable(path, text, mode=0o755):
 
 def setUpModule():
     """어느 테스트도 실제 caffeinate를 실행하거나 시스템 임시 폴더에 파일을 남기지 않게 한다."""
-    folder = Path(tempfile.mkdtemp()).resolve()
-    unittest.addModuleCleanup(shutil.rmtree, folder)
-    executable(folder / "caffeinate", "#!/bin/sh\nexit 0\n")
-    for patch in (mock.patch.object(tempfile, "tempdir", str(folder)),
-                  mock.patch.dict(os.environ, {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"})):
+    global shared, patches
+    shared = Path(tempfile.mkdtemp()).resolve()
+    executable(shared / "caffeinate", "#!/bin/sh\nexit 0\n")
+    patches = (mock.patch.object(tempfile, "tempdir", str(shared)),
+               mock.patch.dict(os.environ, {"PATH": f"{shared}{os.pathsep}{os.environ['PATH']}"}))
+    for patch in patches:
         patch.start()
-        unittest.addModuleCleanup(patch.stop)
+
+
+def tearDownModule():
+    for patch in patches:
+        patch.stop()
+    shutil.rmtree(shared)
 
 
 class SleepingClock:
     """잠자기 뒤처럼 time()만 건너뛴다. review가 보는 time 모듈만 대체하므로 다른 모듈의 시간은 그대로다."""
 
-    def __init__(self, seconds, asleep):
-        self.seconds, self.asleep = seconds, asleep
+    def __init__(self, seconds, asleep, survived=lambda: None):
+        """survived: 깬 뒤의 시각을 한 번 보고도 에이전트를 끝내지 않고 다시 시각을 재면 부른다."""
+        self.seconds, self.asleep, self.survived, self.woken = seconds, asleep, survived, False
 
     def __getattr__(self, name):
         return getattr(time, name)
 
     def time(self):
-        return time.time() + (self.seconds if self.asleep() else 0)
+        if not self.asleep():
+            return time.time()
+        if self.woken:
+            self.survived()
+        self.woken = True
+        return time.time() + self.seconds
+
+
+def verify(record):
+    """PR 하나를 처음부터 끝까지 검증한다. GitHub과 Git만 대체하고, 남긴 상태와 댓글을 record에 넘긴다."""
+    def run(*args, **kwargs):
+        if args[:3] == ("gh", "repo", "view"):
+            return "https://example.test/o/r"
+        if args[:3] == ("gh", "pr", "view"):
+            return json.dumps({**PR, "title": "t", "body": "b", "headRefOid": "abc",
+                               "url": "https://example.test/o/r/pull/7"})
+        if "--input" in args:
+            record("comment", json.loads(kwargs["input"])["body"])
+        for arg in args:
+            if arg.startswith("state="):
+                record("state", arg.removeprefix("state="))
+        return ""
+
+    with mock.patch.multiple(review, run=run, merge_commit=lambda *_: "m", snapshot=mock.DEFAULT):
+        return review.main("7")
 
 
 def human(reason):
@@ -217,10 +274,10 @@ class AgentTest(unittest.TestCase):
         for folder in (self.bin, self.bin / "seen", self.temp, self.output):
             folder.mkdir()
         self.codex = self.bin / "codex"
-        executable(self.codex, FAKE_CODEX.format(python=sys.executable))
+        executable(self.codex, FAKE_CODEX.format(python=sys.executable, limit=LIMIT))
         # 폴더를 지우기 전에 먼저 지워서, 아직 남은 가짜 프로세스가 스스로 끝나게 한다.
         self.addCleanup(self.codex.unlink, missing_ok=True)
-        executable(self.bin / "caffeinate", FAKE_CAFFEINATE.format(home=self.bin))
+        executable(self.bin / "caffeinate", FAKE_CAFFEINATE.format(home=self.bin, ticks=LIMIT * 20))
         self.plan()
         for patch in (mock.patch.object(tempfile, "tempdir", str(self.temp)),
                       mock.patch.dict(os.environ, {"PATH": str(self.bin)})):
@@ -228,7 +285,7 @@ class AgentTest(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def plan(self, reviewers=None, **changes):
-        every = {"exit": 0, "seconds": 0, "says": "", "needs_caffeinate": False,
+        every = {"exit": 0, "holds": False, "says": "", "needs_caffeinate": False,
                  "result": json.dumps(result(finding("advisory"))), **changes}
         (self.bin / "plan.json").write_text(json.dumps({"all": every, **(reviewers or {})}))
 
@@ -249,23 +306,10 @@ class AgentTest(unittest.TestCase):
         return data, shown.getvalue()
 
     def verify(self):
-        """PR 하나를 처음부터 끝까지 검증한다. GitHub과 Git만 대체한다."""
+        """(종료 코드, 터미널 출력)을 반환한다."""
         self.states, self.comments, shown = [], [], io.StringIO()
-
-        def run(*args, **kwargs):
-            if args[:3] == ("gh", "repo", "view"):
-                return "https://example.test/o/r"
-            if args[:3] == ("gh", "pr", "view"):
-                return json.dumps({**PR, "title": "t", "body": "b", "headRefOid": "abc",
-                                   "url": "https://example.test/o/r/pull/7"})
-            if "--input" in args:
-                self.comments.append(json.loads(kwargs["input"])["body"])
-            self.states += [a.removeprefix("state=") for a in args if a.startswith("state=")]
-            return ""
-
-        with mock.patch.multiple(review, run=run, merge_commit=lambda *_: "m", snapshot=mock.DEFAULT), \
-                contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown):
-            code = review.main("7")
+        with contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown):
+            code = verify(lambda kind, value: (self.states if kind == "state" else self.comments).append(value))
         return code, shown.getvalue()
 
     def kept_logs(self):
@@ -274,7 +318,7 @@ class AgentTest(unittest.TestCase):
     def assert_ended_early(self, reviewer):
         started = self.seen(f"{reviewer}.started")
         self.assertIsNotNone(started, "codex가 실행되지 않음")
-        self.assertIsNone(self.seen(f"{reviewer}.finished"), "제한을 넘긴 프로세스를 끝내지 않고 기다림")
+        self.assertIsNone(self.seen(f"{reviewer}.finished"), "프로세스를 끝내지 않고 기다림")
         # 회수하지 않은 프로세스는 끝났어도 신호를 받을 수 있다.
         with self.assertRaises(ProcessLookupError, msg="프로세스가 남아 있거나 회수되지 않음"):
             os.kill(started["pid"], 0)
@@ -312,7 +356,7 @@ class AgentTest(unittest.TestCase):
         self.assertIsNone(self.ask()[0])
 
     def test_agent_over_the_limit_is_ended_right_after_waking_up(self):
-        self.plan(seconds=2, says=LEAK)
+        self.plan(holds=True, says=LEAK)
         clock = SleepingClock(review.TIMEOUT + 60, lambda: self.running("tests"))
         with mock.patch.object(review, "time", clock):
             data, shown = self.ask()
@@ -322,13 +366,14 @@ class AgentTest(unittest.TestCase):
         self.assertEqual([True], [str(log) in shown for log in self.kept_logs()])
 
     def test_agent_within_the_limit_survives_a_short_sleep(self):
-        self.plan(seconds=1.2)
-        clock = SleepingClock(review.TIMEOUT - 120, lambda: self.running("tests"))
+        self.plan(holds=True)
+        clock = SleepingClock(review.TIMEOUT - 120, lambda: self.running("tests"),
+                              survived=(self.bin / "seen" / "release").touch)
         with mock.patch.object(review, "time", clock):
             self.assertEqual(result(finding("advisory")), self.ask()[0])
 
     def test_one_agent_over_the_limit_leaves_the_review_incomplete(self):
-        self.plan({"security": {"seconds": 3}})
+        self.plan({"security": {"holds": True}})
         returned, ask = [], review.ask_codex
 
         def counted(*args):
@@ -345,6 +390,31 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(["pending", "error"], self.states)
         self.assertEqual("security", returned[-1])
         self.assertEqual(1, self.comments[0].count("검증이 끝나지 않음"))
+
+    def test_interrupt_ends_every_agent_and_never_records_success(self):
+        self.plan(holds=True)
+        events, shown = self.root / "events", self.root / "shown"
+        with shown.open("w") as stream:
+            process = subprocess.Popen(
+                [sys.executable, "-c", INTERRUPTED, str(events), str(self.bin / "seen")],
+                cwd=Path(__file__).parent, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+                env={**os.environ, "TMPDIR": str(self.temp), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1"})
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        end = time.monotonic() + LIMIT
+        while not all(self.seen(f"{name}.started") for name in review.NAMES) and time.monotonic() < end:
+            time.sleep(0.02)
+        process.send_signal(signal.SIGINT)  # 터미널의 Ctrl+C와 달리 에이전트에는 보내지 않는다.
+        try:
+            code = process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.fail("Ctrl+C를 받고도 끝나지 않음")
+        for name in review.NAMES:
+            self.assert_ended_early(name)
+        self.assertNotEqual(0, code, shown.read_text(encoding="utf-8"))
+        # left가 있으면 에이전트를 회수하지 않은 것이다.
+        self.assertEqual([["state", "pending"], ["state", "error"]],
+                         [json.loads(line) for line in events.read_text().splitlines()])
 
     def test_macos_does_not_idle_sleep_during_the_review(self):
         self.plan(needs_caffeinate=True)
