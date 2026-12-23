@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+from html import escape
 
 MARKER = "<!-- covia-merge -->"
 # 여기에 맞는 파일만 자동 머지한다. 새로운 위치의 파일은 기본으로 사람이 확인한다.
@@ -34,13 +35,34 @@ def needs_human(files):
     return sorted(n for n in names if not AUTO.search(n) or PROTECTED.search(n))
 
 
+def file_list(files, limit):
+    lines = []
+    for name in files[:limit]:
+        label = escape(" ".join(name.splitlines()), quote=False).replace("@", "@\u200b")
+        lines.append(f"- `{label}`")
+    if len(files) > limit:
+        lines.append(f"- 그 외 {len(files) - limit}개")
+    return "\n".join(lines)
+
+
 def notice(api, pull, text):
     comments = f"{api}/issues/{pull['number']}/comments"
     found = gh("api", "--paginate", comments, "--jq",
-               f'.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("{MARKER}"))) | .id')
-    target = ["-X", "PATCH", f"{api}/issues/comments/{found.splitlines()[-1]}"] if found else [comments]
-    body = f"{MARKER}\n{text}\n\n기준 커밋 `{pull['head']['sha'][:7]}`"
-    gh("api", *target, "--input", "-", "--silent", input=json.dumps({"body": body}))
+               f'.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("{MARKER}")))'
+               ' | {id, body}')
+    previous = [json.loads(line) for line in found.splitlines()]
+    body = (f"{MARKER}\n{text}\n\n기준 커밋 `{pull['head']['sha'][:7]}`\n"
+            "이후 새 커밋이 올라왔다면 AI 검증 댓글에서 최신 결과를 확인해 주세요.")
+    if any(comment["body"] == body for comment in previous):
+        return
+
+    # 기존 댓글을 수정하면 알림이 가지 않는다.
+    gh("api", comments, "--input", "-", "--silent", input=json.dumps({"body": body}))
+    for comment in previous:
+        try:
+            gh("api", "-X", "DELETE", f"{api}/issues/comments/{comment['id']}", "--silent")
+        except (RuntimeError, OSError) as error:
+            print(f"이전 머지 안내 댓글 {comment['id']}을 지우지 못했습니다. {error}")
 
 
 def eligible(pull, repo, sha):
@@ -75,25 +97,25 @@ def main(repo, sha):
     pull = json.loads(gh("api", f"{api}/pulls/{number}"))
     if not eligible(pull, repo, sha):
         return "대상 없음"
+    title = "## 🟡 머지할 차례입니다\n\n"
     # 파일 목록 API는 3,000개까지만 준다. 전부 확인하지 못하면 자동 머지하지 않는다.
     if len(files) != pull["changed_files"]:
-        notice(api, pull, "검증은 통과했지만 변경 파일을 모두 확인하지 못했습니다. 사람이 확인하고 머지하세요.")
+        notice(api, pull, title + "변경된 파일을 모두 확인하지 못했습니다. 전체 변경 내용을 확인한 뒤 머지해 주세요.")
         return "사람 확인"
     if AI_HUMAN in (ai["description"] or ""):
-        notice(api, pull, "검증을 모두 통과했습니다. AI 검증 댓글의 이유를 사람이 확인하고 머지하세요.")
+        notice(api, pull, title + "AI 검증 댓글을 읽고 문제가 없으면 머지해 주세요.")
         return "사람 확인"
     reasons = needs_human(files)
     if reasons:
-        shown = "\n".join(f"- `{name}`" for name in reasons[:50])
-        rest = f"\n- 그 외 {len(reasons) - 50}개" if len(reasons) > 50 else ""
-        notice(api, pull, f"검증을 모두 통과했습니다. 아래 파일은 사람이 확인하고 머지해야 합니다.\n\n{shown}{rest}")
+        notice(api, pull, title + "아래 파일의 변경 내용을 확인한 뒤 머지해 주세요.\n\n" + file_list(reasons, 50))
         return "사람 확인"
 
     try:
         gh("pr", "merge", str(number), "--repo", repo, "--rebase", "--match-head-commit", sha)
     except RuntimeError:
-        notice(api, pull, "검증은 통과했지만 자동 머지하지 못했습니다. 브랜치가 최신 main보다 뒤처졌거나 충돌이 "
-                          "있으면 갱신해 푸시하고 AI 검증을 다시 실행하세요. 아니면 PR 머지 워크플로의 로그를 확인하세요.")
+        notice(api, pull, "## 🟠 자동 머지하지 못했습니다\n\n"
+                          "브랜치가 최신 main보다 뒤처졌거나 충돌이 있다면 개발 AI에게 브랜치를 갱신해 푸시하고 "
+                          "AI 검증을 다시 실행해 달라고 요청해 주세요. 그 외에는 PR 머지 워크플로의 로그를 확인해 주세요.")
         raise
 
     branch = pull["head"]["ref"]
