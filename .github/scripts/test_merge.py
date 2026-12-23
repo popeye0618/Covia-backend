@@ -102,6 +102,7 @@ class MergeTest(unittest.TestCase):
     def issue_comments(self, args, path, text, stuck):
         """GitHub의 댓글 API. 목록은 모든 댓글에서 --jq가 고른 필드를 한 줄에 하나씩 준다. 지울 댓글은 Python에서 고른다."""
         if "DELETE" in args:
+            self.assertRegex(path, rf"^repos/{REPO}/issues/comments/\d+$")
             self.deleted.append((int(path.rsplit("/", 1)[1]), len(self.comments)))
             if stuck:
                 raise RuntimeError("gh api: 댓글을 지우지 못함")
@@ -113,6 +114,7 @@ class MergeTest(unittest.TestCase):
             self.comments.append((args, body))
             self.left.append(existing(99, body))
             return "" if "--silent" in args else json.dumps(self.left[-1])
+        self.assertEqual(f"repos/{REPO}/issues/7/comments", path, "다른 PR의 댓글까지 조회함")
         self.assertIn("--paginate", args)
         fields = re.fullmatch(r"\.\[\]\s*\|\s*\{(.+)\}", args[args.index("--jq") + 1])
         self.assertTrue(fields, "댓글을 --jq에서 고름")
@@ -232,6 +234,20 @@ class MergeTest(unittest.TestCase):
                     with contextlib.suppress(RuntimeError):
                         self.execute(**options, old=self.left if old is None else old)
                 self.assertEqual(([], [], 1), (self.comments, self.deleted, len(self.left)))
+
+    def test_rerun_deletes_notices_left_by_a_failed_deletion(self):
+        self.execute(files=("build.gradle",))
+        same, other = existing(12, self.comments[0][1]), existing(13, "다른 안내")
+        for old in ([existing(11, f"{merge.MARKER}\n이전"), same, other], [same, other, existing(14, f"{merge.MARKER}\n이전")]):
+            self.execute(files=("build.gradle",), old=old)
+            self.assertEqual([], self.comments)
+            self.assertEqual([same, other], self.left)
+
+    def test_file_name_cannot_leave_its_code_span(self):
+        for name in ("a`[글](https://x.test)`b.xml", "`a.xml", "a``b`c.xml"):
+            with self.subTest(name):
+                line = next(item for item in merge.file_list([name]).splitlines() if item.startswith("- "))
+                self.assertRegex(line, r"^- (`+)(?!`)(?:(?!\1).)+(?<!`)\1$")
 
     def test_undeletable_notice_does_not_change_the_result(self):
         old = [existing(11, f"{merge.MARKER}\n이전"), existing(12, f"{merge.MARKER}\n이전")]
