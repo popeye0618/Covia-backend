@@ -108,7 +108,7 @@ class MergeTest(unittest.TestCase):
                 raise RuntimeError("gh api: 댓글을 지우지 못함")
             self.left = [c for c in self.left if c["id"] != self.deleted[-1][0]]
             return ""
-        if text:
+        if ("--input", "-") in zip(args, args[1:]):  # 없으면 gh는 본문을 보내지 않고 목록을 조회한다.
             self.assertEqual(f"repos/{REPO}/issues/7/comments", path, "수정하면 알림이 가지 않는다")
             if post_fails:
                 raise RuntimeError("gh api: 댓글을 쓰지 못함")
