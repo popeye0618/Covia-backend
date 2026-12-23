@@ -454,7 +454,7 @@ class LiveReconcileIntegrationTest {
     @CsvSource({"participant_left,PARTICIPANT_REMOVED", "participant_left,CONNECTION_TIMEOUT", "participant_joined,"})
     void lateEventOfAnOlderConnectionDoesNotChangeTheSeatHeldForTheNewerOne(String event, String reason) throws Exception {
         var older = connect(member);
-        var newer = new Participant(older.connection(), "PA_" + UUID.randomUUID(), older.joinedAtMs() + 1, true);
+        var newer = reconnectedAfterOneMillisecond(older);
         leaveLiveKit(older);
         enterLiveKit(newer);
         joined(newer);
@@ -560,6 +560,155 @@ class LiveReconcileIntegrationTest {
 
         assertConfirmed(missed);
         assertThat(participants(session)).containsExactly(missed);
+    }
+
+    /** 늦게 온 알림은 지금 접속해 있다는 증거가 아니다. 실제로 접속해 있으면 다음 비교가 찾는다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void lateJoinEventOfTheMissingConnectionChangesNothingUntilItIsFoundAgain(boolean expired) throws Exception {
+        var missing = connectAMinuteAgo(member);
+        joined(missing);
+        leaveLiveKit(missing);
+        reconciler.reconcile();
+        assertHeld(missing, session);
+        if (expired) {
+            fixture.expireAt(session, member, missing.joinedAtMs() + 30_000);
+        }
+        var held = seats(session);
+
+        for (int i = 0; i < 2; i++) {
+            joined(missing);
+            assertThat(seats(session)).isEqualTo(held);
+        }
+
+        enterLiveKit(missing);
+        reconciler.reconcile();
+        assertConfirmed(missing);
+        verify(rooms, never()).disconnect(anyLong(), any(), any());
+    }
+
+    /** 알림이 잠금을 기다리는 사이 비교가 자리를 맡아 둔다. 기다리기 전의 상태로 판단하면 자리를 되살린다. */
+    @Test
+    void joinEventThatWaitedWhileTheSeatWasHeldDoesNotReviveIt() throws Exception {
+        var missing = connect(member);
+        leaveLiveKit(missing);
+
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var handling = transactions.execute(status -> {
+                db.queryForObject("select id from study_sessions where id=? for update", Long.class, session);
+                var pending = worker.submit(() -> {
+                    joined(missing);
+                    return null;
+                });
+                awaitLockWait(pending);
+                // 이 트랜잭션에서 실행되므로 알림보다 먼저 자리를 바꾸고 함께 커밋한다.
+                reconciler.reconcile();
+                return pending;
+            });
+            assertThat(handling).succeedsWithin(Duration.ofSeconds(10));
+        }
+
+        assertHeld(missing, session);
+        verify(rooms, never()).disconnect(anyLong(), any(), any());
+    }
+
+    @Test
+    void connectionMadeOneMillisecondAfterTheMissingOneIsConfirmedByItsEvent() throws Exception {
+        var missing = connect(member);
+        leaveLiveKit(missing);
+        reconciler.reconcile();
+        var returned = reconnectedAfterOneMillisecond(missing);
+        enterLiveKit(returned);
+
+        joined(returned);
+
+        assertConfirmed(returned);
+    }
+
+    /** 저장된 시각만으로는 비교가 맡아 둔 접속과 구분되지 않는다. 끊지 않고 다음 비교에 맡긴다. */
+    @Test
+    void connectionMadeOneMillisecondAfterTheEndedOneIsKeptAndConfirmedByTheNextRun() throws Exception {
+        var ended = connect(member);
+        leaveLiveKit(ended);
+        left(ended, "CONNECTION_TIMEOUT");
+        var held = seats(session);
+        var returned = reconnectedAfterOneMillisecond(ended);
+        enterLiveKit(returned);
+
+        joined(returned);
+        assertThat(seats(session)).isEqualTo(held);
+
+        reconciler.reconcile();
+        assertConfirmed(returned);
+        verify(rooms, never()).disconnect(anyLong(), any(), any());
+    }
+
+    @Test
+    void reconnectionToAHeldSeatWhoseEventWasMissedIsConfirmed() throws Exception {
+        var ended = connect(member);
+        leaveLiveKit(ended);
+        left(ended, "CONNECTION_TIMEOUT");
+        var returned = reconnected(ended);
+        enterLiveKit(returned);
+
+        reconciler.reconcile();
+
+        assertConfirmed(returned);
+        assertThat(participants(session)).containsExactly(returned);
+    }
+
+    @Test
+    void lateJoinEventOfAMemberBannedWhileTheSeatWasHeldIsIgnoredAndTheNextRunRemovesTheConnection() throws Exception {
+        var missing = connect(member);
+        leaveLiveKit(missing);
+        reconciler.reconcile();
+        db.update("insert into session_entry_bans(session_id, user_id) values (?,?)", session, member);
+        enterLiveKit(missing);
+        var held = seats(session);
+
+        joined(missing);
+        assertThat(seats(session)).isEqualTo(held);
+        assertThat(participants(session)).containsExactly(missing);
+
+        reconciler.reconcile();
+        assertThat(participants(session)).isEmpty();
+    }
+
+    /** 이미 새 접속으로 바뀐 옛 접속이다. 내보내면 같은 예약으로 막 다시 접속한 새 연결이 대신 끊길 수 있다. */
+    @ParameterizedTest(name = "알림: {0}, 만료: {1}")
+    @CsvSource({"true,false", "true,true", "false,false", "false,true"})
+    void connectionOlderThanTheOneRecordedInTheHeldSeatIsIgnored(boolean lateEvent, boolean expired) throws Exception {
+        var older = connectAMinuteAgo(member);
+        joined(older);
+        var newer = reconnected(older);
+        joined(newer);
+        left(newer, "CONNECTION_TIMEOUT");
+        if (expired) {
+            fixture.expireAt(session, member, older.joinedAtMs() + 30_000);
+        }
+        var held = seats(session);
+
+        process(lateEvent, older);
+
+        assertThat(seats(session)).isEqualTo(held);
+        verify(rooms, never()).disconnect(anyLong(), any(), any());
+    }
+
+    /** 접속 시각은 같은 예약 안에서만 비교한다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void oldDeviceIsRemovedWhileTheSeatOfTheNewDeviceIsHeld(boolean lateEvent) throws Exception {
+        var old = connectAMinuteAgo(member);
+        joined(old);
+        var current = switchDevice(old);
+        joined(current);
+        left(current, "CONNECTION_TIMEOUT");
+        var held = seats(session);
+
+        process(lateEvent, old);
+
+        assertThat(participants(session)).isEmpty();
+        assertThat(seats(session)).isEqualTo(held);
     }
 
     @Test
@@ -843,6 +992,10 @@ class LiveReconcileIntegrationTest {
     /** 같은 예약으로 다시 접속하면 sid가 달라지고 접속 시각이 커진다. */
     private static Participant reconnected(Participant participant) {
         return connection(participant.connection().userId(), participant.connection().reservationId());
+    }
+
+    private static Participant reconnectedAfterOneMillisecond(Participant participant) {
+        return new Participant(participant.connection(), "PA_" + UUID.randomUUID(), participant.joinedAtMs() + 1, true);
     }
 
     /** 목록에는 나오지만 아직 ACTIVE가 아니다. */

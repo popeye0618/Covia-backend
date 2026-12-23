@@ -260,9 +260,10 @@ class LiveWebhookApiIntegrationTest {
                 Integer.class, session)).isZero();
     }
 
-    @Test
-    void bannedMemberIsDisconnected() throws Exception {
-        var connection = enter(member);
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void bannedMemberIsDisconnectedWhetherOrNotTheSeatWasConfirmed(boolean confirmed) throws Exception {
+        var connection = confirmed ? connect(member) : enter(member);
         db.update("insert into session_entry_bans(session_id, user_id) values (?,?)", session, member);
 
         assertDisconnectedAndSeatReleased(connection);
@@ -298,7 +299,7 @@ class LiveWebhookApiIntegrationTest {
         accepts(event("participant_connection_aborted", ended, "JOIN_FAILURE"));
         accepts(event("participant_joined", ended, null));
 
-        verify(rooms).disconnect(session, ended.target(), ended.sid());
+        verifyNoInteractions(rooms);
         assertThat(seatOf(member)).containsEntry("expires_at", expiresAt)
                 .containsEntry("connection_joined_at_ms", ended.joinedAtMs());
 
@@ -307,8 +308,9 @@ class LiveWebhookApiIntegrationTest {
         assertConfirmed(next);
     }
 
+    /** 이미 나간 접속을 내보내면, 같은 예약으로 막 다시 접속한 새 연결이 대신 끊길 수 있다. */
     @Test
-    void lateJoinOfAnEndedConnectionDoesNotConfirmTheHeldSeatAgain() throws Exception {
+    void lateJoinOfAnEndedConnectionNeitherConfirmsTheHeldSeatAgainNorDisconnects() throws Exception {
         var ended = connect(member);
         accepts(event("participant_left", ended, "CONNECTION_TIMEOUT"));
         var held = seatOf(member);
@@ -316,7 +318,7 @@ class LiveWebhookApiIntegrationTest {
         accepts(event("participant_joined", ended, null));
 
         assertThat(seatOf(member)).isEqualTo(held);
-        verify(rooms).disconnect(session, ended.target(), ended.sid());
+        verifyNoInteractions(rooms);
     }
 
     @Test
