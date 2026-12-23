@@ -39,6 +39,10 @@ public class StudySessionRepository implements StudyActivity {
                 .param(studyId).query(SessionHeaderOut.class).list();
     }
 
+    public Optional<Long> findStudyId(long sessionId) {
+        return db.sql("select study_id from study_sessions where id=?").param(sessionId).query(Long.class).optional();
+    }
+
     public SessionHeaderOut header(long studyId, long sessionId) {
         return db.sql(HEADER_BY_ID).params(studyId, sessionId)
                 .query(SessionHeaderOut.class).optional().orElseThrow(SessionErrorCode.MISSING::failure);

@@ -21,6 +21,7 @@ import org.springframework.security.web.context.SecurityContextRepository;
 import org.springframework.security.web.csrf.CsrfAuthenticationStrategy;
 import org.springframework.security.web.csrf.CsrfTokenRepository;
 import org.springframework.security.web.csrf.HttpSessionCsrfTokenRepository;
+import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 
 import java.util.List;
 
@@ -49,6 +50,7 @@ public class SecurityConfig {
             CsrfTokenRepository csrfTokenRepository,
             AuthLogoutSuccessHandler logoutSuccessHandler
     ) throws Exception {
+        var liveWebhook = PathPatternRequestMatcher.pathPattern(HttpMethod.POST, "/api/livekit/webhook");
         http
                 .authenticationManager(authenticationManager)
 
@@ -58,6 +60,7 @@ public class SecurityConfig {
 
                 .csrf(csrf -> csrf
                         .csrfTokenRepository(csrfTokenRepository)
+                        .ignoringRequestMatchers(liveWebhook)
                 )
 
                 .logout(logout -> logout
@@ -68,6 +71,8 @@ public class SecurityConfig {
                 )
 
                 .authorizeHttpRequests(authorize -> authorize
+                        .requestMatchers(liveWebhook).permitAll()
+
                         .requestMatchers(HttpMethod.POST, PUBLIC_POST_PATHS)
                         .permitAll()
 

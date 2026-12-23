@@ -51,10 +51,24 @@ public class SessionSeatRepository {
                 """).params(userId, deviceId.toString(), reservationId.toString(), expiresAt, sessionId, seatNo).update();
     }
 
+    private boolean lockSession(long sessionId) {
+        // 입장·회차 종료와 같은 순서로 회차를 먼저 잠근다. 탈퇴한 회원의 자리도 처리한다.
+        return db.sql("select id from study_sessions where id=? for update").param(sessionId)
+                .query(Long.class).optional().isPresent();
+    }
+
+    public boolean hold(long sessionId, long userId, UUID reservationId) {
+        if (!lockSession(sessionId)) {
+            return false;
+        }
+        return db.sql("""
+                update session_entry_seats set expires_at=utc_timestamp(6) + interval 2 minute
+                where session_id=? and user_id=? and reservation_id=? and expires_at is null
+                """).params(sessionId, userId, reservationId.toString()).update() == 1;
+    }
+
     public boolean release(long sessionId, long userId, UUID reservationId) {
-        // 입장·회차 종료와 같은 순서로 회차를 먼저 잠근다. 탈퇴한 회원의 자리도 해제할 수 있다.
-        if (db.sql("select id from study_sessions where id=? for update").param(sessionId)
-                .query(Long.class).optional().isEmpty()) {
+        if (!lockSession(sessionId)) {
             return false;
         }
         return db.sql("""

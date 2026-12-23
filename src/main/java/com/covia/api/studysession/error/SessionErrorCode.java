@@ -26,7 +26,8 @@ public enum SessionErrorCode implements ErrorCode {
     ENTRY_BANNED("SES_ERR-015", HttpStatus.FORBIDDEN, "이 회차에서 강퇴되어 다시 입장할 수 없습니다."),
     ROOM_FULL("SES_ERR-016", HttpStatus.CONFLICT, "화상 정원 6명이 모두 찼습니다."),
     RESERVATION_EXPIRED("SES_ERR-017", HttpStatus.CONFLICT, "기존 입장 예약이 만료되었거나 해제되었습니다. 다시 입장해주세요."),
-    LIVE_UNAVAILABLE("SES_ERR-018", HttpStatus.SERVICE_UNAVAILABLE, "화상 입장을 준비 중입니다.");
+    LIVE_UNAVAILABLE("SES_ERR-018", HttpStatus.SERVICE_UNAVAILABLE, "화상 입장을 준비 중입니다."),
+    INVALID_LIVE_SIGNATURE("SES_ERR-019", HttpStatus.UNAUTHORIZED, "화상 서버 알림의 서명을 확인할 수 없습니다.");
 
     private final String code;
     private final HttpStatus httpStatus;

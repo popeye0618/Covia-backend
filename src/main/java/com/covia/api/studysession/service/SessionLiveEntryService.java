@@ -74,6 +74,11 @@ public class SessionLiveEntryService {
     }
 
     @Transactional
+    public boolean holdReservation(long userId, long sessionId, UUID reservationId) {
+        return seats.hold(sessionId, userId, reservationId);
+    }
+
+    @Transactional
     public boolean releaseReservation(long userId, long sessionId, UUID reservationId) {
         return seats.release(sessionId, userId, reservationId);
     }
