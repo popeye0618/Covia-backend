@@ -61,9 +61,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringBootTest(properties = {
         "spring.session.data.redis.namespace=covia:withdrawal-test:${random.uuid}",
-        "app.study-session.start-enabled=true",
-        // LiveKit이 없으면 끊기 작업이 처리되지 않고 남는다.
-        "app.livekit.url="
+        "app.study-session.start-enabled=true"
 })
 class WithdrawalIntegrationTest {
 
@@ -137,7 +135,7 @@ class WithdrawalIntegrationTest {
     }
 
     @Test
-    void leavesTheLiveSessionOfEveryJoinedStudy() throws Exception {
+    void leavesTheSeatsOfEveryJoinedStudy() throws Exception {
         long leader = register(UUID.randomUUID() + "@example.test");
         long seated = study(leader, owner);
         long seatedSession = startSession(leader, seated);
@@ -147,7 +145,7 @@ class WithdrawalIntegrationTest {
         long otherSeatedSession = startSession(leader, otherSeated);
         enter(owner, otherSeated, otherSeatedSession);
         long withoutSeat = study(leader, owner);
-        long withoutSeatSession = startSession(leader, withoutSeat);
+        startSession(leader, withoutSeat);
         long notLive = study(leader, owner);
         studySessions.end(leader, notLive, startSession(leader, notLive));
         long alreadyLeft = study(leader, owner);
@@ -160,8 +158,8 @@ class WithdrawalIntegrationTest {
         assertThat(jdbc.queryForList("select session_id from session_entry_seats where user_id=?", Long.class, owner)).isEmpty();
         assertThat(jdbc.queryForList("select session_id from session_entry_seats where user_id=?", Long.class, leader))
                 .containsExactly(seatedSession);
-        // 알림을 잃으면 자리 없이 접속해 있을 수 있어, 자리가 없어도 진행 중 회차면 끊는다.
-        assertThat(disconnectTasks(owner)).containsExactlyInAnyOrder(seatedSession, otherSeatedSession, withoutSeatSession);
+        // 테스트에는 LiveKit 설정이 없으므로 자리가 있던 회차의 작업만 남고, 처리되지 않는다.
+        assertThat(disconnectTasks(owner)).containsExactlyInAnyOrder(seatedSession, otherSeatedSession);
         assertThat(disconnectTasks(leader)).isEmpty();
     }
 

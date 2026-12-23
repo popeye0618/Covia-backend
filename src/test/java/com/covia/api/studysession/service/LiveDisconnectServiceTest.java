@@ -3,10 +3,12 @@ package com.covia.api.studysession.service;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxyUtil;
 import ch.qos.logback.core.read.ListAppender;
 import com.covia.api.studysession.repository.LiveDisconnectTasks;
 import com.covia.api.studysession.repository.LiveDisconnectTasks.Task;
 import com.covia.api.studysession.repository.SessionSeatRepository;
+import com.covia.api.studysession.repository.SessionSeatRepository.Reservation;
 import com.covia.api.studysession.repository.StudySessionRepository;
 import com.covia.api.studysession.service.LiveRoomClient.Connection;
 import org.junit.jupiter.api.BeforeEach;
@@ -18,6 +20,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.CannotAcquireLockException;
 
+import java.io.UncheckedIOException;
+import java.net.ConnectException;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -91,6 +95,20 @@ class LiveDisconnectServiceTest {
         verify(tasks).complete(MEMBER_TASK.id());
     }
 
+    /** 새 예약으로 접속하는 중이다. 확인과 제거 사이에 접속하면 새 연결이 끊길 수 있어 나중에 다시 확인한다. */
+    @Test
+    void oldConnectionIsCheckedAgainLaterWhileTheMemberIsConnectingWithANewReservation() {
+        due(MEMBER_TASK);
+        when(seats.findReservation(SESSION, USER)).thenReturn(Optional.of(new Reservation(UUID.randomUUID(), true)));
+        connected(RESERVATION.toString());
+
+        service.processDue();
+
+        verify(rooms, never()).disconnect(anyLong(), anyLong(), any());
+        verify(tasks, never()).complete(MEMBER_TASK.id());
+        verify(tasks).retryLater(MEMBER_TASK.id());
+    }
+
     @Test
     void memberWhoIsNotConnectedNeedsNoRemoval() {
         due(MEMBER_TASK);
@@ -150,10 +168,12 @@ class LiveDisconnectServiceTest {
         verify(tasks).complete(OTHER_ROOM_TASK.id());
     }
 
+    /** 감싼 예외의 메시지는 모두 같으므로 원인까지 있어야 연결 거절과 시간 초과를 구분한다. */
     @Test
-    void failureIsLoggedWithTheSessionAndTheMember() {
+    void failureIsLoggedWithTheSessionTheMemberAndTheCause() {
         due(MEMBER_TASK);
-        fail(Failure.LOOKUP);
+        when(rooms.findConnection(SESSION, USER)).thenThrow(
+                new UncheckedIOException("LiveKit 요청 실패", new ConnectException("Connection refused")));
         var logger = (Logger) LoggerFactory.getLogger(LiveDisconnectService.class);
         var logs = new ListAppender<ILoggingEvent>();
         logs.start();
@@ -165,8 +185,11 @@ class LiveDisconnectServiceTest {
         }
 
         assertThat(logs.list).filteredOn(event -> event.getLevel() == Level.WARN)
-                .extracting(ILoggingEvent::getFormattedMessage)
-                .anySatisfy(message -> assertThat(message).contains(String.valueOf(SESSION), String.valueOf(USER)));
+                .anySatisfy(event -> {
+                    assertThat(event.getFormattedMessage()).contains(String.valueOf(SESSION), String.valueOf(USER));
+                    assertThat(event.getFormattedMessage() + ThrowableProxyUtil.asString(event.getThrowableProxy()))
+                            .contains("ConnectException", "Connection refused");
+                });
     }
 
     @Test
@@ -187,7 +210,8 @@ class LiveDisconnectServiceTest {
     }
 
     private void seated(UUID reservationId) {
-        when(seats.findReservation(SESSION, USER)).thenReturn(Optional.ofNullable(reservationId));
+        when(seats.findReservation(SESSION, USER))
+                .thenReturn(Optional.ofNullable(reservationId).map(id -> new Reservation(id, false)));
     }
 
     private void connected(String metadata) {
