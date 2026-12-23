@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import io
 import json
 import os
@@ -8,6 +9,7 @@ from unittest import mock
 
 import merge
 import review
+from test_review import HIDDEN, describe
 
 SHA = "abc"
 REPO = "o/r"
@@ -19,7 +21,7 @@ REF_UPDATE = {"repositoryId": "ID", "name": "GitRefname", "beforeOid": "GitObjec
 
 
 def existing(number, body, login=BOT):
-    return {"id": number, "body": body, "login": login, "user": {"login": login}}
+    return {"id": number, "body": body, "user": {"login": login}}
 
 
 class PathTest(unittest.TestCase):
@@ -55,7 +57,7 @@ class MergeTest(unittest.TestCase):
         old: PR에 이미 있는 댓글. stuck: 댓글을 지우지 못한다. self.left에는 끝난 뒤의 댓글이 남는다."""
         self.calls, self.comments, self.requests, self.remote = [], [], [], SHA
         self.left, self.deleted = list(old), []
-        info = {"number": 7, "state": "open", "draft": False,
+        info = {"number": 7, "state": "open", "draft": False, "body": describe(),
                 "base": {"ref": "main", "repo": {"node_id": "R_1"}},
                 "head": {"sha": SHA, "ref": branch, "repo": {"full_name": REPO}},
                 "changed_files": len(files) if count is None else count, **pull}
@@ -98,7 +100,7 @@ class MergeTest(unittest.TestCase):
             return merge.main(REPO, SHA)
 
     def issue_comments(self, args, path, text, stuck):
-        """GitHub의 댓글 API. 목록은 --jq의 조건에 맞는 댓글을 한 줄에 하나씩 JSON 객체로 준다."""
+        """GitHub의 댓글 API. 목록은 모든 댓글에서 --jq가 고른 필드를 한 줄에 하나씩 준다. 지울 댓글은 Python에서 고른다."""
         if "DELETE" in args:
             self.deleted.append((int(path.rsplit("/", 1)[1]), len(self.comments)))
             if stuck:
@@ -111,9 +113,12 @@ class MergeTest(unittest.TestCase):
             self.comments.append((args, body))
             self.left.append(existing(99, body))
             return "" if "--silent" in args else json.dumps(self.left[-1])
-        query = " ".join(args)
-        return "\n".join(json.dumps(c) for c in self.left if (BOT not in query or c["login"] == BOT)
-                         and (merge.MARKER not in query or c["body"].startswith(merge.MARKER)))
+        self.assertIn("--paginate", args)
+        fields = re.fullmatch(r"\.\[\]\s*\|\s*\{(.+)\}", args[args.index("--jq") + 1])
+        self.assertTrue(fields, "댓글을 --jq에서 고름")
+        paths = dict(re.fullmatch(r"\s*(\w+)(?:\s*:\s*\.([\w.]+))?\s*", f).groups() for f in fields[1].split(","))
+        return "\n".join(json.dumps({name: functools.reduce(dict.get, (path or name).split("."), c)
+                                     for name, path in paths.items()}) for c in self.left)
 
     def update_refs(self, args, fails):
         """GitHub처럼 beforeOid가 현재 커밋과 같을 때만 브랜치를 삭제한다. 변수로 넘기지 않은 값은 None으로 남는다."""
@@ -201,6 +206,25 @@ class MergeTest(unittest.TestCase):
                 self.assertEqual("description" not in options and "files" in options, "build.gradle" in body)
                 self.assertNotIn(files[0], body)
 
+    def test_description_changed_after_the_review_needs_a_human(self):
+        for body in (describe({"결정할 것": "보관 기간"}), describe({"결정할 것": "보관 기간"}, "\r\n"), describe({"결정할 것": None}),
+                     describe({"되돌리는 방법": "<!-- 안내 -->"}), "", None, HIDDEN[0], HIDDEN[2]):
+            for options in ({"body": body}, {"later": {"body": body}}):
+                with self.subTest(options):
+                    self.assertEqual("사람 확인", self.execute(**options))
+                    self.assertFalse(self.merged())
+                    self.assertEqual([], self.requests)
+                    self.assert_notice("🟡 머지할 차례입니다", "PR 설명이 바뀌")
+
+    def test_latest_description_without_a_decision_is_merged(self):
+        for body in (describe(newline="\r\n"), describe({"결정할 것": "- 없음."}), describe({"결정할 것": "<!-- 안내 -->\n없음"})):
+            with self.subTest(body):
+                self.assert_merged_quietly(self.execute(body=describe({"결정할 것": "보관 기간"}), later={"body": body}))
+
+    def test_decision_seen_by_the_review_is_not_reported_as_a_change(self):
+        self.execute(description=review.HUMAN, body=describe({"결정할 것": "보관 기간"}))
+        self.assertNotIn("바뀌", self.assert_notice("🟡 머지할 차례입니다", "AI 검증 댓글"))
+
     def test_replaces_previous_notices_with_a_new_comment(self):
         """새 댓글만 알림이 간다. 다른 사람과 다른 봇 기능의 댓글은 지우지 않는다."""
         self.execute(files=("build.gradle",))
@@ -213,7 +237,8 @@ class MergeTest(unittest.TestCase):
         self.assertEqual([(11, 1), (12, 1)], sorted(self.deleted), "새 댓글을 만들기 전에 지움")
 
     def test_same_notice_for_the_same_commit_is_not_repeated(self):
-        for options in ({"files": ("build.gradle",)}, {"description": review.HUMAN}, {"count": 3001}, {"merge_fails": True}):
+        for options in ({"files": ("build.gradle",)}, {"description": review.HUMAN}, {"count": 3001}, {"body": None},
+                        {"merge_fails": True}):
             with self.subTest(options):
                 for old in ([], None):
                     with contextlib.suppress(RuntimeError):
