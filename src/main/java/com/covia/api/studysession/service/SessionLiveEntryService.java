@@ -62,9 +62,8 @@ public class SessionLiveEntryService {
         var reservationId = UUID.randomUUID();
         var expiresAt = now.plus(RESERVATION_TTL);
         seats.reserve(sessionId, target.seatNo(), userId, deviceId, reservationId, expiresAt);
-        if (confirmedReservationId != null) {
-            disconnects.enqueueMember(sessionId, userId);
-        }
+        // 참가 알림을 놓치면 만료된 자리를 다른 회원이 가져가도 옛 연결이 남을 수 있다.
+        disconnects.enqueueMember(sessionId, userId);
         return new SessionSeatDecision.Reserved(reservationId, expiresAt.toInstant(ZoneOffset.UTC));
     }
 
