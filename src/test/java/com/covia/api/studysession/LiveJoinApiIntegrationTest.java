@@ -238,13 +238,15 @@ class LiveJoinApiIntegrationTest {
     @TestPropertySource(properties = "app.livekit.api-secret=")
     class WithoutApiSecret {
         @Test
-        void entryIsUnavailableAndLeavesNoReservation() throws Exception {
+        void entryIsUnavailableAndLeavesNoReservationOrDisconnectTask() throws Exception {
             long session = startSession(study);
             rejects(request(member, session, deviceOnly(UUID.randomUUID())), SessionErrorCode.LIVE_UNAVAILABLE)
                     .andExpect(status().isServiceUnavailable())
                     .andExpect(jsonPath("$.code").value("SES_ERR-018"))
                     .andExpect(jsonPath("$.message").value("화상 입장을 준비 중입니다."));
             assertThat(occupiedSeats(session)).isZero();
+            assertThat(db.queryForObject("select count(*) from live_disconnect_tasks where session_id=?",
+                    Integer.class, session)).isZero();
         }
 
         @Test
