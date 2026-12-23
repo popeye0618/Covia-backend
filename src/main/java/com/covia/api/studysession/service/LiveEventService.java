@@ -32,23 +32,21 @@ public class LiveEventService {
         var event = verify(authorization, body);
         var participant = event.getParticipant();
         var sessionId = LiveKitNames.parseSessionId(event.getRoom().getName());
-        var userId = LiveKitNames.parseUserId(participant.getIdentity());
-        if (sessionId == null || userId == null) {
+        var connection = LiveKitNames.parseConnection(participant.getIdentity());
+        if (sessionId == null || connection == null) {
             return;
         }
 
-        var reservationId = parseReservationId(participant.getMetadata());
+        long userId = connection.userId();
+        var reservationId = connection.reservationId();
         long joinedAtMs = participant.getJoinedAtMs();
         switch (event.getEvent()) {
             case "participant_joined" -> {
-                if (reservationId == null || !confirm(userId, sessionId, reservationId, joinedAtMs)) {
-                    rooms.disconnect(sessionId, userId, participant.getSid());
+                if (!confirm(userId, sessionId, reservationId, joinedAtMs)) {
+                    rooms.disconnect(sessionId, connection, participant.getSid());
                 }
             }
             case "participant_left", "participant_connection_aborted" -> {
-                if (reservationId == null) {
-                    return;
-                }
                 switch (participant.getDisconnectReason()) {
                     case PARTICIPANT_REMOVED, ROOM_DELETED, ROOM_CLOSED ->
                             seats.releaseReservation(userId, sessionId, reservationId, joinedAtMs);
@@ -81,15 +79,6 @@ public class LiveEventService {
             return seats.confirmReservation(userId, studyId.get(), sessionId, reservationId, joinedAtMs);
         } catch (BizException e) {
             return false;
-        }
-    }
-
-    private static UUID parseReservationId(String metadata) {
-        try {
-            var id = UUID.fromString(metadata);
-            return id.toString().equalsIgnoreCase(metadata) ? id : null;
-        } catch (IllegalArgumentException e) {
-            return null;
         }
     }
 }

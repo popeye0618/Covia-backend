@@ -12,7 +12,9 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.Optional;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 @Component
@@ -28,7 +30,11 @@ public class LiveRoomClient {
                         new OkHttpFactory(false, builder -> builder.callTimeout(3, TimeUnit.SECONDS)));
     }
 
-    public record Connection(String sid, String reservationId) {}
+    public record Connection(long userId, UUID reservationId) {
+        private String identity() {
+            return LiveKitNames.identity(userId, reservationId);
+        }
+    }
 
     public boolean isConfigured() {
         return client != null;
@@ -41,22 +47,36 @@ public class LiveRoomClient {
         return client;
     }
 
-    public Optional<Connection> findConnection(long sessionId, long userId) {
-        var response = execute(requireClient().getParticipant(LiveKitNames.roomName(sessionId), LiveKitNames.identity(userId)));
+    public List<Connection> listConnections(long sessionId) {
+        var response = execute(requireClient().listParticipants(LiveKitNames.roomName(sessionId)));
         if (response.code() == 404) {
-            return Optional.empty();
+            return List.of();
+        }
+        var participants = response.body();
+        if (participants == null) {
+            throw new IllegalStateException("LiveKit 참가자 목록 응답에 본문이 없습니다.");
+        }
+        return participants.stream()
+                .map(participant -> LiveKitNames.parseConnection(participant.getIdentity()))
+                .filter(Objects::nonNull)
+                .toList();
+    }
+
+    public void remove(long sessionId, Connection connection) {
+        execute(requireClient().removeParticipant(LiveKitNames.roomName(sessionId), connection.identity()));
+    }
+
+    public void disconnect(long sessionId, Connection connection, String participantSid) {
+        var response = execute(requireClient().getParticipant(LiveKitNames.roomName(sessionId), connection.identity()));
+        if (response.code() == 404) {
+            return;
         }
         var participant = response.body();
         if (participant == null || participant.getSid().isBlank()) {
             throw new IllegalStateException("LiveKit 참가자 조회 응답에 연결 ID가 없습니다.");
         }
-        return Optional.of(new Connection(participant.getSid(), participant.getMetadata()));
-    }
-
-    public void disconnect(long sessionId, long userId, String participantSid) {
-        var current = findConnection(sessionId, userId);
-        if (current.isPresent() && current.get().sid().equals(participantSid)) {
-            execute(client.removeParticipant(LiveKitNames.roomName(sessionId), LiveKitNames.identity(userId)));
+        if (participant.getSid().equals(participantSid)) {
+            remove(sessionId, connection);
         }
     }
 
