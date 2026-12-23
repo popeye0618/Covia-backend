@@ -25,6 +25,17 @@ public class SessionSeatRepository {
         }
     }
 
+    public record ConfirmedSeat(long sessionId, long userId, UUID reservationId, Long joinedAtMs) {}
+
+    public List<ConfirmedSeat> findConfirmed() {
+        return db.sql("""
+                select session_id, user_id, reservation_id, connection_joined_at_ms
+                from session_entry_seats where user_id is not null and expires_at is null
+                """).query((row, index) -> new ConfirmedSeat(
+                row.getLong("session_id"), row.getLong("user_id"), UUID.fromString(row.getString("reservation_id")),
+                row.getObject("connection_joined_at_ms", Long.class))).list();
+    }
+
     public List<Seat> lockSeats(long sessionId) {
         // 첫 입장에만 여섯 행이 생성된다. 기존 회차에도 같은 경로를 사용한다.
         db.sql("""
@@ -88,6 +99,18 @@ public class SessionSeatRepository {
                   and (connection_joined_at_ms is null or connection_joined_at_ms < ?)
                 """).params(joinedAtMs, sessionId, userId, reservationId.toString(), joinedAtMs).update();
         return false;
+    }
+
+    public boolean holdIfUnchanged(ConfirmedSeat seat) {
+        if (!lockSession(seat.sessionId())) {
+            return false;
+        }
+        // 빈 목록이 잘못된 응답이었다면 같은 접속도 다시 확정할 수 있도록 시각을 지운다.
+        return db.sql("""
+                update session_entry_seats set expires_at=utc_timestamp(6) + interval 2 minute, connection_joined_at_ms=null
+                where session_id=? and user_id=? and reservation_id=? and expires_at is null
+                  and connection_joined_at_ms <=> ?
+                """).params(seat.sessionId(), seat.userId(), seat.reservationId().toString(), seat.joinedAtMs()).update() == 1;
     }
 
     public boolean releaseMember(long sessionId, long userId) {

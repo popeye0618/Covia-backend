@@ -8,6 +8,7 @@ import com.covia.api.studysession.enums.SessionStatus;
 import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.repository.LiveDisconnectTasks;
 import com.covia.api.studysession.repository.SessionSeatRepository;
+import com.covia.api.studysession.repository.SessionSeatRepository.ConfirmedSeat;
 import com.covia.api.studysession.repository.StudySessionRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -88,6 +89,11 @@ public class SessionLiveEntryService {
     @Transactional
     public boolean holdReservation(long userId, long sessionId, UUID reservationId, long joinedAtMs) {
         return seats.hold(sessionId, userId, reservationId, joinedAtMs);
+    }
+
+    @Transactional
+    public boolean holdMissing(ConfirmedSeat seat) {
+        return seats.holdIfUnchanged(seat);
     }
 
     @Transactional

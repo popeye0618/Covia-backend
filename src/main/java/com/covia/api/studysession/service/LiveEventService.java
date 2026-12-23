@@ -3,6 +3,7 @@ package com.covia.api.studysession.service;
 import com.covia.api.global.error.BizException;
 import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.repository.StudySessionRepository;
+import com.covia.api.studysession.service.LiveRoomClient.Connection;
 import io.livekit.server.WebhookReceiver;
 import livekit.LivekitWebhook.WebhookEvent;
 import org.springframework.beans.factory.annotation.Value;
@@ -41,11 +42,7 @@ public class LiveEventService {
         var reservationId = connection.reservationId();
         long joinedAtMs = participant.getJoinedAtMs();
         switch (event.getEvent()) {
-            case "participant_joined" -> {
-                if (!confirm(userId, sessionId, reservationId, joinedAtMs)) {
-                    rooms.disconnect(sessionId, connection, participant.getSid());
-                }
-            }
+            case "participant_joined" -> participantJoined(sessionId, connection, participant.getSid(), joinedAtMs);
             case "participant_left", "participant_connection_aborted" -> {
                 switch (participant.getDisconnectReason()) {
                     case PARTICIPANT_REMOVED, ROOM_DELETED, ROOM_CLOSED ->
@@ -54,6 +51,14 @@ public class LiveEventService {
                 }
             }
         }
+    }
+
+    boolean participantJoined(long sessionId, Connection connection, String sid, long joinedAtMs) {
+        if (confirm(connection.userId(), sessionId, connection.reservationId(), joinedAtMs)) {
+            return true;
+        }
+        rooms.disconnect(sessionId, connection, sid);
+        return false;
     }
 
     private WebhookEvent verify(String authorization, String body) {
