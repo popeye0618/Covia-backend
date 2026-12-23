@@ -64,23 +64,23 @@ public class SessionLiveEntryService {
     }
 
     @Transactional
-    public boolean confirmReservation(long userId, long studyId, long sessionId, UUID reservationId) {
+    public boolean confirmReservation(long userId, long studyId, long sessionId, UUID reservationId, long joinedAtMs) {
         var session = sessionAccess.lockForLiveEntry(userId, studyId, sessionId);
         if (session.status() != SessionStatus.IN_PROGRESS) {
             return false;
         }
         requireNotBanned(sessionId, userId);
-        return seats.confirm(sessionId, userId, reservationId);
+        return seats.confirm(sessionId, userId, reservationId, joinedAtMs);
     }
 
     @Transactional
-    public boolean holdReservation(long userId, long sessionId, UUID reservationId) {
-        return seats.hold(sessionId, userId, reservationId);
+    public boolean holdReservation(long userId, long sessionId, UUID reservationId, long joinedAtMs) {
+        return seats.hold(sessionId, userId, reservationId, joinedAtMs);
     }
 
     @Transactional
-    public boolean releaseReservation(long userId, long sessionId, UUID reservationId) {
-        return seats.release(sessionId, userId, reservationId);
+    public boolean releaseReservation(long userId, long sessionId, UUID reservationId, long joinedAtMs) {
+        return seats.release(sessionId, userId, reservationId, joinedAtMs);
     }
 
     private void requireNotBanned(long sessionId, long userId) {

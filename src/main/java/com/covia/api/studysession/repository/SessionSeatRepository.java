@@ -46,7 +46,8 @@ public class SessionSeatRepository {
     public void reserve(long sessionId, int seatNo, long userId, UUID deviceId, UUID reservationId,
                         LocalDateTime expiresAt) {
         db.sql("""
-                update session_entry_seats set user_id=?, device_id=?, reservation_id=?, expires_at=?
+                update session_entry_seats
+                set user_id=?, device_id=?, reservation_id=?, expires_at=?, connection_joined_at_ms=null
                 where session_id=? and seat_no=?
                 """).params(userId, deviceId.toString(), reservationId.toString(), expiresAt, sessionId, seatNo).update();
     }
@@ -57,38 +58,54 @@ public class SessionSeatRepository {
                 .query(Long.class).optional().isPresent();
     }
 
-    public boolean hold(long sessionId, long userId, UUID reservationId) {
+    public boolean hold(long sessionId, long userId, UUID reservationId, long joinedAtMs) {
         if (!lockSession(sessionId)) {
             return false;
         }
-        return db.sql("""
-                update session_entry_seats set expires_at=utc_timestamp(6) + interval 2 minute
+        int held = db.sql("""
+                update session_entry_seats set expires_at=utc_timestamp(6) + interval 2 minute, connection_joined_at_ms=?
                 where session_id=? and user_id=? and reservation_id=? and expires_at is null
-                """).params(sessionId, userId, reservationId.toString()).update() == 1;
+                  and (connection_joined_at_ms is null or connection_joined_at_ms <= ?)
+                """).params(joinedAtMs, sessionId, userId, reservationId.toString(), joinedAtMs).update();
+        if (held == 1) {
+            return true;
+        }
+        // 종료가 먼저 처리되면 늦은 참가 알림이 예약을 확정하지 못하도록 연결 시각만 남긴다.
+        db.sql("""
+                update session_entry_seats set connection_joined_at_ms=?
+                where session_id=? and user_id=? and reservation_id=? and expires_at is not null
+                  and (connection_joined_at_ms is null or connection_joined_at_ms < ?)
+                """).params(joinedAtMs, sessionId, userId, reservationId.toString(), joinedAtMs).update();
+        return false;
     }
 
-    public boolean release(long sessionId, long userId, UUID reservationId) {
+    public boolean release(long sessionId, long userId, UUID reservationId, long joinedAtMs) {
         if (!lockSession(sessionId)) {
             return false;
         }
         return db.sql("""
-                update session_entry_seats set user_id=null, device_id=null, reservation_id=null, expires_at=null
+                update session_entry_seats
+                set user_id=null, device_id=null, reservation_id=null, expires_at=null, connection_joined_at_ms=null
                 where session_id=? and user_id=? and reservation_id=?
-                """).params(sessionId, userId, reservationId.toString()).update() == 1;
+                  and (connection_joined_at_ms is null or connection_joined_at_ms <= ?)
+                """).params(sessionId, userId, reservationId.toString(), joinedAtMs).update() == 1;
     }
 
-    public boolean confirm(long sessionId, long userId, UUID reservationId) {
+    public boolean confirm(long sessionId, long userId, UUID reservationId, long joinedAtMs) {
         int confirmed = db.sql("""
-                update session_entry_seats set expires_at=null
-                where session_id=? and user_id=? and reservation_id=? and expires_at > utc_timestamp(6)
-                """).params(sessionId, userId, reservationId.toString()).update();
+                update session_entry_seats set expires_at=null, connection_joined_at_ms=?
+                where session_id=? and user_id=? and reservation_id=?
+                  and (expires_at is null or expires_at > utc_timestamp(6))
+                  and (connection_joined_at_ms is null or connection_joined_at_ms < ?)
+                """).params(joinedAtMs, sessionId, userId, reservationId.toString(), joinedAtMs).update();
         if (confirmed == 1) {
             return true;
         }
         return db.sql("""
                 select 1 from session_entry_seats
-                where session_id=? and user_id=? and reservation_id=? and expires_at is null for share
-                """).params(sessionId, userId, reservationId.toString()).query(Integer.class).optional().isPresent();
+                where session_id=? and user_id=? and reservation_id=? and expires_at is null
+                  and connection_joined_at_ms=? for share
+                """).params(sessionId, userId, reservationId.toString(), joinedAtMs).query(Integer.class).optional().isPresent();
     }
 
     public void clear(long sessionId) {

@@ -59,10 +59,10 @@ public class LiveJoinService {
         }
 
         var token = new AccessToken(apiKey, apiSecret);
-        token.setIdentity("member-" + userId);
+        token.setIdentity(LiveKitNames.identity(userId));
         token.setMetadata(reservationId.toString());
         token.setExpiration(Date.from(tokenExpiresAt));
-        token.addGrants(new RoomJoin(true), new RoomName("session-" + sessionId),
+        token.addGrants(new RoomJoin(true), new RoomName(LiveKitNames.roomName(sessionId)),
                 new CanPublish(true), new CanSubscribe(true),
                 new CanPublishData(false), new CanUpdateOwnMetadata(false));
         return new SessionJoinOut(SessionJoinOut.Status.READY, reservationId, serverUrl, token.toJwt(), tokenExpiresAt);

@@ -31,16 +31,17 @@ public class LiveEventService {
     public void handle(String authorization, String body) {
         var event = verify(authorization, body);
         var participant = event.getParticipant();
-        var sessionId = parseId(event.getRoom().getName(), "session-");
-        var userId = parseId(participant.getIdentity(), "member-");
+        var sessionId = LiveKitNames.parseSessionId(event.getRoom().getName());
+        var userId = LiveKitNames.parseUserId(participant.getIdentity());
         if (sessionId == null || userId == null) {
             return;
         }
 
         var reservationId = parseReservationId(participant.getMetadata());
+        long joinedAtMs = participant.getJoinedAtMs();
         switch (event.getEvent()) {
             case "participant_joined" -> {
-                if (reservationId == null || !confirm(userId, sessionId, reservationId)) {
+                if (reservationId == null || !confirm(userId, sessionId, reservationId, joinedAtMs)) {
                     rooms.disconnect(sessionId, userId, participant.getSid());
                 }
             }
@@ -50,8 +51,8 @@ public class LiveEventService {
                 }
                 switch (participant.getDisconnectReason()) {
                     case PARTICIPANT_REMOVED, ROOM_DELETED, ROOM_CLOSED ->
-                            seats.releaseReservation(userId, sessionId, reservationId);
-                    default -> seats.holdReservation(userId, sessionId, reservationId);
+                            seats.releaseReservation(userId, sessionId, reservationId, joinedAtMs);
+                    default -> seats.holdReservation(userId, sessionId, reservationId, joinedAtMs);
                 }
             }
         }
@@ -71,27 +72,15 @@ public class LiveEventService {
         }
     }
 
-    private boolean confirm(long userId, long sessionId, UUID reservationId) {
+    private boolean confirm(long userId, long sessionId, UUID reservationId, long joinedAtMs) {
         var studyId = sessions.findStudyId(sessionId);
         if (studyId.isEmpty()) {
             return false;
         }
         try {
-            return seats.confirmReservation(userId, studyId.get(), sessionId, reservationId);
+            return seats.confirmReservation(userId, studyId.get(), sessionId, reservationId, joinedAtMs);
         } catch (BizException e) {
             return false;
-        }
-    }
-
-    private static Long parseId(String value, String prefix) {
-        if (!value.startsWith(prefix)) {
-            return null;
-        }
-        try {
-            long id = Long.parseLong(value, prefix.length(), value.length(), 10);
-            return id > 0 && value.equals(prefix + id) ? id : null;
-        } catch (NumberFormatException e) {
-            return null;
         }
     }
 
