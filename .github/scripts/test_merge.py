@@ -13,8 +13,13 @@ SHA = "abc"
 REPO = "o/r"
 API = "src/main/java/com/covia/api/"
 BRANCH = "feat/화상-입장"
+BOT = "github-actions[bot]"
 # GitHub GraphQL의 updateRefs 입력 이름과 타입
 REF_UPDATE = {"repositoryId": "ID", "name": "GitRefname", "beforeOid": "GitObjectID", "afterOid": "GitObjectID"}
+
+
+def existing(number, body, login=BOT):
+    return {"id": number, "body": body, "login": login, "user": {"login": login}}
 
 
 class PathTest(unittest.TestCase):
@@ -44,10 +49,12 @@ class PathTest(unittest.TestCase):
 
 class MergeTest(unittest.TestCase):
     def execute(self, ci="success", ai="success", files=(API + "study/A.java",), count=None, merge_fails=False,
-                description="통과", url=f"https://github.com/{REPO}/pull/7", later=None, runs=None, old=None,
-                branch=BRANCH, remote=SHA, delete_fails=None, **pull):
-        """remote: 머지 직후 원격 브랜치의 커밋. None이면 이미 삭제됐다. self.requests에는 브랜치에 닿은 요청이 남는다."""
+                description="통과", url=f"https://github.com/{REPO}/pull/7", later=None, runs=None, old=(),
+                branch=BRANCH, remote=SHA, delete_fails=None, stuck=False, **pull):
+        """remote: 머지 직후 원격 브랜치의 커밋. None이면 이미 삭제됐다. self.requests에는 브랜치에 닿은 요청이 남는다.
+        old: PR에 이미 있는 댓글. stuck: 댓글을 지우지 못한다. self.left에는 끝난 뒤의 댓글이 남는다."""
         self.calls, self.comments, self.requests, self.remote = [], [], [], SHA
+        self.left, self.deleted = list(old), []
         info = {"number": 7, "state": "open", "draft": False,
                 "base": {"ref": "main", "repo": {"node_id": "R_1"}},
                 "head": {"sha": SHA, "ref": branch, "repo": {"full_name": REPO}},
@@ -65,13 +72,12 @@ class MergeTest(unittest.TestCase):
                 return ""
             if "graphql" in args:
                 return self.update_refs(args, delete_fails)
+            if f"repos/{REPO}/issues/" in path:
+                return self.issue_comments(args, path, kwargs.get("input"), stuck)
             # 커밋 확인과 삭제가 나뉘는 REST는 쓰지 않는다.
             if "DELETE" in " ".join(args) or re.match(rf"repos/{REPO}/(git/|branches/|commits/(?!{SHA}/status$))", path):
                 self.requests.append(path)
                 raise RuntimeError("gh api: 브랜치에 REST를 사용함")
-            if "--input" in args:
-                self.comments.append((args, json.loads(kwargs["input"])["body"]))
-                return ""
             if "/actions/" in path:
                 self.assertIn(f"head_sha={SHA}&event=pull_request", path)
                 return json.dumps({"workflow_runs": [{"conclusion": c, "pull_requests": [{"number": n}]}
@@ -83,13 +89,31 @@ class MergeTest(unittest.TestCase):
                 return "\n".join(json.dumps({"filename": f}) for f in files)
             if path.endswith("/pulls/7"):
                 return json.dumps(pulls.pop(0))
-            return old or ""
+            raise AssertionError(args)
 
         self.shown = io.StringIO()
         # PATH를 비워 두면 대체한 gh()를 거치지 않은 호출이 실제 GitHub에 닿지 않는다.
         with mock.patch.object(merge, "gh", gh), mock.patch.dict(os.environ, {"PATH": "/nonexistent"}), \
                 contextlib.redirect_stdout(self.shown), contextlib.redirect_stderr(self.shown):
             return merge.main(REPO, SHA)
+
+    def issue_comments(self, args, path, text, stuck):
+        """GitHub의 댓글 API. 목록은 --jq의 조건에 맞는 댓글을 한 줄에 하나씩 JSON 객체로 준다."""
+        if "DELETE" in args:
+            self.deleted.append((int(path.rsplit("/", 1)[1]), len(self.comments)))
+            if stuck:
+                raise RuntimeError("gh api: 댓글을 지우지 못함")
+            self.left = [c for c in self.left if c["id"] != self.deleted[-1][0]]
+            return ""
+        if text:
+            self.assertEqual(f"repos/{REPO}/issues/7/comments", path, "수정하면 알림이 가지 않는다")
+            body = json.loads(text)["body"]
+            self.comments.append((args, body))
+            self.left.append(existing(99, body))
+            return "" if "--silent" in args else json.dumps(self.left[-1])
+        query = " ".join(args)
+        return "\n".join(json.dumps(c) for c in self.left if (BOT not in query or c["login"] == BOT)
+                         and (merge.MARKER not in query or c["body"].startswith(merge.MARKER)))
 
     def update_refs(self, args, fails):
         """GitHub처럼 beforeOid가 현재 커밋과 같을 때만 브랜치를 삭제한다. 변수로 넘기지 않은 값은 None으로 남는다."""
@@ -156,22 +180,59 @@ class MergeTest(unittest.TestCase):
             self.assertEqual("대상 없음", self.execute(**options))
             self.assertFalse(self.merged(), options)
 
-    def test_hands_protected_or_incomplete_changes_to_a_human(self):
-        for options in ({"files": (API + "study/A.java", "build.gradle")}, {"count": 3001},
-                        {"description": review.HUMAN}):
-            self.assertEqual("사람 확인", self.execute(**options))
-            self.assertFalse(self.merged())
-            self.assertEqual(1, len(self.comments))
-            self.assertIn(SHA[:7], self.comments[0][1])
+    def assert_notice(self, title, *words):
+        """댓글 하나에 결론과 다음 행동을 쓰고, 이후 커밋의 결과는 어디서 보는지 알린다. 댓글 본문을 반환한다."""
+        self.assertEqual(1, len(self.comments))
+        body = self.comments[0][1]
+        self.assertEqual([merge.MARKER, f"## {title}"], [line for line in body.splitlines() if line][:2])
+        for word in (f"기준 커밋 `{SHA[:7]}`", *words):
+            self.assertIn(word, body)
+        self.assertTrue(any("새 커밋" in line and "AI 검증 댓글" in line for line in body.splitlines()), body)
+        return body
 
-    def test_updates_the_existing_notice(self):
-        self.execute(files=("build.gradle",), old="11\n12")
-        self.assertIn(f"repos/{REPO}/issues/comments/12", self.comments[0][0])
+    def test_hands_protected_or_incomplete_changes_to_a_human(self):
+        files = (API + "study/A.java", "build.gradle")
+        for options, words in (({"files": files}, ["`build.gradle`"]), ({"count": 3001}, ["모두 확인하지 못"]),
+                               ({"files": files, "description": review.HUMAN}, ["AI 검증 댓글", "머지"])):
+            with self.subTest(options):
+                self.assertEqual("사람 확인", self.execute(**options))
+                self.assertFalse(self.merged())
+                body = self.assert_notice("🟡 머지할 차례입니다", *words)
+                self.assertEqual("description" not in options and "files" in options, "build.gradle" in body)
+                self.assertNotIn(files[0], body)
+
+    def test_replaces_previous_notices_with_a_new_comment(self):
+        """새 댓글만 알림이 간다. 다른 사람과 다른 봇 기능의 댓글은 지우지 않는다."""
+        self.execute(files=("build.gradle",))
+        same = self.comments[0][1]
+        others = [existing(13, same, "someone"), existing(14, "다른 안내"), existing(15, f"인용: {merge.MARKER}")]
+        old = [existing(11, same.replace(SHA, "def")), existing(12, f"{merge.MARKER}\n다른 결과\n\n기준 커밋 `{SHA}`"), *others]
+        self.assertEqual("사람 확인", self.execute(files=("build.gradle",), old=old))
+        self.assertEqual([same], [body for _, body in self.comments])
+        self.assertEqual([*others, existing(99, same)], self.left)
+        self.assertEqual([(11, 1), (12, 1)], sorted(self.deleted), "새 댓글을 만들기 전에 지움")
+
+    def test_same_notice_for_the_same_commit_is_not_repeated(self):
+        for options in ({"files": ("build.gradle",)}, {"description": review.HUMAN}, {"count": 3001}, {"merge_fails": True}):
+            with self.subTest(options):
+                for old in ([], None):
+                    with contextlib.suppress(RuntimeError):
+                        self.execute(**options, old=self.left if old is None else old)
+                self.assertEqual(([], [], 1), (self.comments, self.deleted, len(self.left)))
+
+    def test_undeletable_notice_does_not_change_the_result(self):
+        old = [existing(11, f"{merge.MARKER}\n이전"), existing(12, f"{merge.MARKER}\n이전")]
+        self.assertEqual("사람 확인", self.execute(files=("build.gradle",), old=old, stuck=True))
+        self.assertEqual({11, 12}, {number for number, _ in self.deleted})
+        self.assertEqual(1, len(self.comments))
+        self.assertTrue(self.shown.getvalue().strip())
+        with self.assertRaisesRegex(RuntimeError, "behind"):
+            self.execute(merge_fails=True, old=old, stuck=True)
 
     def test_reports_a_refused_merge(self):
         with self.assertRaises(RuntimeError):
             self.execute(merge_fails=True)
-        self.assertEqual(1, len(self.comments))
+        self.assert_notice("🟠 자동 머지하지 못했습니다", "main", "충돌", "로그")
         self.assertEqual([], self.requests)
 
     def test_deletes_the_merged_branch_in_one_request(self):
