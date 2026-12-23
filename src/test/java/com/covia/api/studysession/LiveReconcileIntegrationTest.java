@@ -449,12 +449,12 @@ class LiveReconcileIntegrationTest {
         assertThat(participants(session)).containsExactly(connection);
     }
 
-    /** 두 접속은 예약이 같고 접속 시각만 다르다. */
+    /** 두 접속은 예약이 같고 접속 시각만 다르다. 가장 구분하기 어려운 1ms 차이로 확인한다. */
     @ParameterizedTest
     @CsvSource({"participant_left,PARTICIPANT_REMOVED", "participant_left,CONNECTION_TIMEOUT", "participant_joined,"})
     void lateEventOfAnOlderConnectionDoesNotChangeTheSeatHeldForTheNewerOne(String event, String reason) throws Exception {
         var older = connect(member);
-        var newer = reconnected(older);
+        var newer = new Participant(older.connection(), "PA_" + UUID.randomUUID(), older.joinedAtMs() + 1, true);
         leaveLiveKit(older);
         enterLiveKit(newer);
         joined(newer);
@@ -472,11 +472,19 @@ class LiveReconcileIntegrationTest {
         assertThat(participants(session)).containsExactly(newer);
     }
 
-    /** LiveKit은 종료 알림을 보낸 직후에도 나간 참가자를 잠깐 목록에 남긴다. */
-    @Test
-    void connectionEndedByAnEventIsNotRevivedWhileItLingersInTheList() throws Exception {
-        var ended = connect(member);
+    /**
+     * LiveKit은 종료 알림을 보낸 직후에도 나간 참가자를 잠깐 목록에 남긴다. 이미 나간 접속을 내보내면, 같은 예약으로
+     * 막 다시 접속한 새 연결이 대신 끊길 수 있다.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void connectionEndedByAnEventIsNeitherRevivedNorRemovedWhileItLingersInTheList(boolean expired) throws Exception {
+        var ended = connectAMinuteAgo(member);
+        joined(ended);
         left(ended, "CONNECTION_TIMEOUT");
+        if (expired) {
+            fixture.expireAt(session, member, ended.joinedAtMs() + 30_000);
+        }
         var held = seats(session);
 
         for (var listed : List.of(List.of(ended), List.<Participant>of(), List.of(ended))) {
@@ -484,6 +492,63 @@ class LiveReconcileIntegrationTest {
             reconciler.reconcile();
             assertThat(seats(session)).as("참가자 목록: %s", listed).isEqualTo(held);
         }
+        verify(rooms, never()).disconnect(anyLong(), any(), any());
+    }
+
+    /** 자리를 비교 전에 읽은 상태로 판단하면 끝난 접속인지 알 수 없다. */
+    @Test
+    void connectionsWhoseEndIsProcessedDuringTheLookupAreNotRemoved() throws Exception {
+        var joinMissed = connectWithoutEvent(member);
+        var older = connect(leader);
+        var reconnectionMissed = reconnected(older);
+        leaveLiveKit(older);
+        enterLiveKit(reconnectionMissed);
+        var ended = new AtomicReference<List<Map<String, Object>>>();
+        when(rooms.listParticipants(session)).thenAnswer(call -> {
+            left(joinMissed, "CLIENT_INITIATED");
+            left(reconnectionMissed, "CLIENT_INITIATED");
+            ended.set(seats(session));
+            return List.of(joinMissed, reconnectionMissed);
+        });
+
+        var logs = logsWhileReconciling(Level.INFO);
+
+        verify(rooms, never()).disconnect(anyLong(), any(), any());
+        assertThat(ended.get()).isNotNull();
+        assertThat(seats(session)).isEqualTo(ended.get());
+        assertThat(logs).as("하지 않은 일은 남기지 않는다")
+                .noneMatch(mentions(session, member)).noneMatch(mentions(session, leader));
+    }
+
+    @Test
+    void reconnectionAfterTheHeldSeatExpiredIsRemovedUnlikeTheEndedConnection() throws Exception {
+        var ended = connect(member);
+        leaveLiveKit(ended);
+        left(ended, "CONNECTION_TIMEOUT");
+        fixture.expireAfterSeconds(session, member, -60);
+        var expired = seats(session);
+        enterLiveKit(reconnected(ended));
+
+        reconciler.reconcile();
+
+        assertThat(participants(session)).isEmpty();
+        assertThat(seats(session)).isEqualTo(expired);
+    }
+
+    /** 자리에 같은 접속이 기록돼 있어도 끝난 접속이 아니다. */
+    @Test
+    void memberBannedRightAfterTheSeatWasConfirmedIsRemoved() {
+        var banned = connectWithoutEvent(member);
+        when(rooms.listParticipants(session)).thenAnswer(call -> {
+            var listed = participants(session);
+            joined(banned);
+            db.update("insert into session_entry_bans(session_id, user_id) values (?,?)", session, member);
+            return listed;
+        });
+
+        reconciler.reconcile();
+
+        assertThat(participants(session)).isEmpty();
     }
 
     @Test
