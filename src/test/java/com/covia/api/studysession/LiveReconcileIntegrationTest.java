@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
@@ -404,6 +405,148 @@ class LiveReconcileIntegrationTest {
             }
         }
         return List.of();
+    }
+
+    private enum SeatBeforeTheLookup {
+        RESERVED, CONFIRMED, CONFIRMED_FOR_AN_OLDER_CONNECTION
+    }
+
+    /** 목록을 받은 뒤 처리하기 전에 회원이 나갔고 종료 알림은 오지 않았다. 옛 목록은 지금 접속해 있다는 증거가 아니다. */
+    @ParameterizedTest
+    @EnumSource
+    void oldListDoesNotReviveTheSeatThatAnotherServerHeldMeanwhile(SeatBeforeTheLookup before) throws Exception {
+        var gone = switch (before) {
+            case RESERVED -> connectWithoutEvent(member);
+            case CONFIRMED -> connect(member);
+            case CONFIRMED_FOR_AN_OLDER_CONNECTION -> {
+                var older = connect(member);
+                leaveLiveKit(older);
+                var newer = reconnected(older);
+                enterLiveKit(newer);
+                yield newer;
+            }
+        };
+
+        var held = reconcileWithTheListFromBefore(() -> leaveAndBeHeldByAnotherServer(gone));
+
+        assertThat(seats(session)).isEqualTo(held);
+        verify(rooms, never()).disconnect(anyLong(), any(), any());
+    }
+
+    /** 예약과 저장된 접속 시각이 조회 전과 같아, 만료 시각으로만 다시 맡아 둔 것을 안다. */
+    @Test
+    void oldListDoesNotReviveTheSeatThatWasConfirmedAndHeldAgainMeanwhile() throws Exception {
+        var gone = heldAndFoundAgain(member);
+        var before = seatOf(gone);
+
+        var held = reconcileWithTheListFromBefore(() -> {
+            leaveAndBeHeldByAnotherServer(gone);
+            // 두 번 맡아 둔 간격이 짧아도 구분해야 한다.
+            db.update("update session_entry_seats set expires_at=? + interval 1000 microsecond where session_id=? and user_id=?",
+                    before.get("expires_at"), session, member);
+            assertThat(seatOf(gone)).containsEntry("connection_joined_at_ms", before.get("connection_joined_at_ms"));
+        });
+
+        assertThat(seats(session)).isEqualTo(held);
+        verify(rooms, never()).disconnect(anyLong(), any(), any());
+    }
+
+    /** 조회 전과 같은지 잠그기 전에 확인하면, 잠금을 기다리는 사이 다시 맡아 둔 자리를 되살린다. */
+    @Test
+    void oldListThatWaitedWhileTheSeatWasHeldAgainDoesNotReviveIt() throws Exception {
+        var gone = heldAndFoundAgain(member);
+        var held = new AtomicReference<List<Map<String, Object>>>();
+
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var waiting = transactions.execute(status -> {
+                db.queryForObject("select id from users where id=? for update", Long.class, member);
+                var pending = worker.submit(reconciler::reconcile);
+                awaitLockWait(pending);
+                // 이 트랜잭션에서 실행되므로 기다리는 비교보다 먼저 자리를 바꾸고 함께 커밋한다.
+                leaveAndBeHeldByAnotherServer(gone);
+                held.set(seats(session));
+                return pending;
+            });
+            assertThat(waiting).succeedsWithin(Duration.ofSeconds(10));
+        }
+
+        assertThat(seats(session)).isEqualTo(held.get());
+        verify(rooms, never()).disconnect(anyLong(), any(), any());
+    }
+
+    /** 다른 서버가 잘못된 빈 목록을 받아 맡아 뒀다. 회원은 계속 접속해 있다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void memberStillConnectedWhenTheSeatWasHeldMeanwhileIsJudgedByTheNextRun(boolean banned) throws Exception {
+        var connected = connectWithoutEvent(member);
+
+        var held = reconcileWithTheListFromBefore(() -> {
+            leaveAndBeHeldByAnotherServer(connected);
+            enterLiveKit(connected);
+            if (banned) {
+                db.update("insert into session_entry_bans(session_id, user_id) values (?,?)", session, member);
+            }
+        });
+        assertThat(seats(session)).isEqualTo(held);
+        assertThat(participants(session)).containsExactly(connected);
+
+        reconciler.reconcile();
+        if (banned) {
+            assertThat(participants(session)).isEmpty();
+        } else {
+            assertConfirmed(connected);
+            assertThat(participants(session)).containsExactly(connected);
+        }
+    }
+
+    @Test
+    void sessionWithOnlyUnconfirmedSeatsIsNotLookedUpWithoutARoom() throws Exception {
+        left(connect(member), "CONNECTION_TIMEOUT");
+        reserve(leader);
+        liveKit.remove(session);
+        var seats = seats(session);
+
+        reconciler.reconcile();
+
+        verify(rooms, atLeastOnce()).listSessionIds();
+        verify(rooms, never()).listParticipants(session);
+        assertThat(seats(session)).isEqualTo(seats);
+    }
+
+    /** 비교가 맡아 둔 뒤 같은 접속이 다시 목록에 보인다. */
+    private Participant heldAndFoundAgain(long userId) throws Exception {
+        var participant = connect(userId);
+        leaveLiveKit(participant);
+        reconciler.reconcile();
+        assertHeld(participant, session);
+        enterLiveKit(participant);
+        return participant;
+    }
+
+    /** 다른 서버의 비교가 접속을 확정했고, 회원이 알림 없이 나간 뒤 그다음 비교가 자리를 맡아 뒀다. */
+    private void leaveAndBeHeldByAnotherServer(Participant participant) {
+        reconciler.reconcile();
+        assertConfirmed(participant);
+        leaveLiveKit(participant);
+        reconciler.reconcile();
+        assertHeld(participant, session);
+    }
+
+    /** 참가자 목록을 받은 직후 {@code change}가 일어난 비교를 실행하고, 그 직후의 자리를 돌려준다. */
+    private List<Map<String, Object>> reconcileWithTheListFromBefore(Runnable change) {
+        var changing = new AtomicBoolean();
+        var changed = new AtomicReference<List<Map<String, Object>>>();
+        when(rooms.listParticipants(session)).thenAnswer(call -> {
+            var listed = participants(session);
+            if (!changing.getAndSet(true)) {
+                change.run();
+                changed.set(seats(session));
+            }
+            return listed;
+        });
+        reconciler.reconcile();
+        assertThat(changed.get()).as("조회하는 사이 자리가 바뀌었다").isNotNull();
+        return changed.get();
     }
 
     /** 방 목록에 아직 없던 방이다. 방 목록만 보고 참가자가 없다고 보면 막 접속한 회원의 자리를 놓는다. */
