@@ -4,7 +4,6 @@ import os
 import re
 import subprocess
 import sys
-from urllib.parse import quote
 
 MARKER = "<!-- covia-merge -->"
 # 여기에 맞는 파일만 자동 머지한다. 새로운 위치의 파일은 기본으로 사람이 확인한다.
@@ -13,6 +12,14 @@ AUTO = re.compile(r"^src/test/|^src/main/resources/templates/|^src/main/java/com
 # 이름에 드러나지 않는 변경은 AI 검증자가 코드를 읽고 판단해 ai-review 상태에 남긴다.
 PROTECTED = re.compile(r"^src/main/.*(/login/|/config/|migration|Auth|Login|Guest|Password|Security|Config)")
 AI_HUMAN = "사람 확인"
+DELETE_BRANCH = """
+mutation($repo: ID!, $name: GitRefname!, $before: GitObjectID!, $after: GitObjectID!) {
+  updateRefs(input: {
+    repositoryId: $repo
+    refUpdates: [{name: $name, beforeOid: $before, afterOid: $after}]
+  }) { clientMutationId }
+}
+"""
 
 
 def gh(*args, **kwargs):
@@ -91,14 +98,12 @@ def main(repo, sha):
 
     branch = pull["head"]["ref"]
     if branch != "main":
-        ref = f"heads/{quote(branch)}"
+        # 머지 후 새로 올라온 커밋을 지우지 않도록 확인과 삭제를 한 요청으로 처리한다.
         try:
-            if gh("api", f"{api}/git/ref/{ref}", "--jq", ".object.sha") == sha:
-                gh("api", "-X", "DELETE", f"{api}/git/refs/{ref}")
-            else:
-                print(f"머지한 커밋과 일치하지 않아 브랜치를 남겼습니다. {branch!r}")
+            gh("api", "graphql", "-f", f"query={DELETE_BRANCH}", "-f", f"repo={pull['base']['repo']['node_id']}",
+               "-f", f"name=refs/heads/{branch}", "-f", f"before={sha}", "-f", "after=" + "0" * 40)
         except (RuntimeError, OSError):
-            print(f"브랜치 조회 또는 삭제에 실패했습니다. {branch!r}")
+            print(f"브랜치를 삭제하지 못했습니다. {branch!r}")
     return "머지 완료"
 
 
