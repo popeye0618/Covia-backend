@@ -19,6 +19,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
@@ -51,6 +52,21 @@ public class StudySessionRepository implements StudyActivity {
     public SessionHeaderOut lockHeader(long studyId, long sessionId) {
         return db.sql(HEADER_BY_ID + " for update").params(studyId, sessionId)
                 .query(SessionHeaderOut.class).optional().orElseThrow(SessionErrorCode.MISSING::failure);
+    }
+
+    public List<Long> lockLiveSessions(Collection<Long> studyIds) {
+        if (studyIds.isEmpty()) {
+            return List.of();
+        }
+        // 스터디 인덱스로 조회하면 정렬 전에 잠길 수 있어 회차 ID 순서로 하나씩 잠근다.
+        var ids = db.sql("select id from study_sessions where study_id in (:studies) and live_slot=1 order by id")
+                .param("studies", studyIds).query(Long.class).list();
+        var locked = new ArrayList<Long>();
+        for (long id : ids) {
+            db.sql("select id from study_sessions where id=? and live_slot=1 for update")
+                    .param(id).query(Long.class).optional().ifPresent(locked::add);
+        }
+        return locked;
     }
 
     public boolean isEntryBanned(long sessionId, long userId) {

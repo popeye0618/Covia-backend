@@ -6,6 +6,7 @@ import com.covia.api.studysession.dto.SessionHeaderOut;
 import com.covia.api.studysession.dto.SessionSeatDecision;
 import com.covia.api.studysession.enums.SessionStatus;
 import com.covia.api.studysession.error.SessionErrorCode;
+import com.covia.api.studysession.repository.LiveDisconnectTasks;
 import com.covia.api.studysession.repository.SessionSeatRepository;
 import com.covia.api.studysession.repository.StudySessionRepository;
 import lombok.RequiredArgsConstructor;
@@ -25,6 +26,7 @@ public class SessionLiveEntryService {
     private final SessionAccess sessionAccess;
     private final StudySessionRepository sessions;
     private final SessionSeatRepository seats;
+    private final LiveDisconnectTasks disconnects;
 
     @Transactional
     public SessionSeatDecision join(long userId, long studyId, long sessionId, boolean recordingConsent,
@@ -60,7 +62,18 @@ public class SessionLiveEntryService {
         var reservationId = UUID.randomUUID();
         var expiresAt = now.plus(RESERVATION_TTL);
         seats.reserve(sessionId, target.seatNo(), userId, deviceId, reservationId, expiresAt);
+        if (confirmedReservationId != null) {
+            disconnects.enqueueMember(sessionId, userId);
+        }
         return new SessionSeatDecision.Reserved(reservationId, expiresAt.toInstant(ZoneOffset.UTC));
+    }
+
+    @Transactional
+    public void leave(long userId, long studyId, long sessionId, UUID reservationId) {
+        sessionAccess.lockForLiveEntry(userId, studyId, sessionId);
+        if (seats.release(sessionId, userId, reservationId)) {
+            disconnects.enqueueMember(sessionId, userId);
+        }
     }
 
     @Transactional

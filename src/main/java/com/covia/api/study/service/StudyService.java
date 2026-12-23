@@ -3,6 +3,7 @@ package com.covia.api.study.service;
 import com.covia.api.global.error.BizException;
 import com.covia.api.study.api.SessionStudyAccess;
 import com.covia.api.study.api.StudyActivity;
+import com.covia.api.study.api.StudyLiveAccess;
 import com.covia.api.study.dto.StudyCreateIn;
 import com.covia.api.study.dto.StudyMemberOut;
 import com.covia.api.study.dto.StudyOut;
@@ -34,6 +35,7 @@ public class StudyService implements SessionStudyAccess {
     private final StudyMemberRepository members;
     private final UserAccountAccess accounts;
     private final StudyActivity activity;
+    private final StudyLiveAccess liveAccess;
 
     @Transactional
     public StudyOut create(Long userId, StudyCreateIn input) {
@@ -107,6 +109,7 @@ public class StudyService implements SessionStudyAccess {
     @Transactional
     public void leave(Long userId, Long studyId) {
         requireMemberForUpdate(userId, studyId, accounts.lockAndCheckActive(userId)).leave();
+        liveAccess.leave(userId, List.of(studyId));
     }
 
     @Transactional

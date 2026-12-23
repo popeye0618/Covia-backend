@@ -6,11 +6,17 @@ import org.springframework.stereotype.Repository;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 @Repository
 @RequiredArgsConstructor
 public class SessionSeatRepository {
+    private static final String RELEASE_MEMBER = """
+            update session_entry_seats
+            set user_id=null, device_id=null, reservation_id=null, expires_at=null, connection_joined_at_ms=null
+            where session_id=? and user_id=?
+            """;
     private final JdbcClient db;
 
     public record Seat(int seatNo, Long userId, UUID deviceId, UUID reservationId, LocalDateTime expiresAt) {
@@ -37,6 +43,11 @@ public class SessionSeatRepository {
 
     private static UUID parseUuid(String text) {
         return text == null ? null : UUID.fromString(text);
+    }
+
+    public Optional<UUID> findReservation(long sessionId, long userId) {
+        return db.sql("select reservation_id from session_entry_seats where session_id=? and user_id=?")
+                .params(sessionId, userId).query(String.class).optional().map(UUID::fromString);
     }
 
     public LocalDateTime nowUtc() {
@@ -79,14 +90,21 @@ public class SessionSeatRepository {
         return false;
     }
 
+    public void releaseMember(long sessionId, long userId) {
+        db.sql(RELEASE_MEMBER).params(sessionId, userId).update();
+    }
+
+    public boolean release(long sessionId, long userId, UUID reservationId) {
+        return db.sql(RELEASE_MEMBER + " and reservation_id=?")
+                .params(sessionId, userId, reservationId.toString()).update() == 1;
+    }
+
     public boolean release(long sessionId, long userId, UUID reservationId, long joinedAtMs) {
         if (!lockSession(sessionId)) {
             return false;
         }
-        return db.sql("""
-                update session_entry_seats
-                set user_id=null, device_id=null, reservation_id=null, expires_at=null, connection_joined_at_ms=null
-                where session_id=? and user_id=? and reservation_id=?
+        return db.sql(RELEASE_MEMBER + """
+                  and reservation_id=?
                   and (connection_joined_at_ms is null or connection_joined_at_ms <= ?)
                 """).params(sessionId, userId, reservationId.toString(), joinedAtMs).update() == 1;
     }
@@ -108,7 +126,7 @@ public class SessionSeatRepository {
                 """).params(sessionId, userId, reservationId.toString(), joinedAtMs).query(Integer.class).optional().isPresent();
     }
 
-    public void clear(long sessionId) {
-        db.sql("delete from session_entry_seats where session_id=?").param(sessionId).update();
+    public boolean clear(long sessionId) {
+        return db.sql("delete from session_entry_seats where session_id=?").param(sessionId).update() > 0;
     }
 }
