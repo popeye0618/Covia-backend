@@ -13,6 +13,7 @@ import com.covia.api.studysession.dto.SessionHeaderOut;
 import com.covia.api.studysession.dto.SessionPlanUpdateIn;
 import com.covia.api.studysession.dto.SessionPresentation;
 import com.covia.api.studysession.enums.QuestionState;
+import com.covia.api.studysession.enums.SessionStatus;
 import com.covia.api.studysession.error.SessionErrorCode;
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -42,6 +43,10 @@ public class StudySessionRepository implements StudyActivity {
 
     public Optional<Long> findStudyId(long sessionId) {
         return db.sql("select study_id from study_sessions where id=?").param(sessionId).query(Long.class).optional();
+    }
+
+    public Optional<SessionStatus> findStatus(long sessionId) {
+        return db.sql("select status from study_sessions where id=?").param(sessionId).query(SessionStatus.class).optional();
     }
 
     public SessionHeaderOut header(long studyId, long sessionId) {

@@ -3,6 +3,8 @@ package com.covia.api.studysession.service;
 import com.covia.api.studysession.error.SessionErrorCode;
 import io.livekit.server.RoomServiceClient;
 import io.livekit.server.okhttp.OkHttpFactory;
+import livekit.LivekitModels.ParticipantInfo;
+import livekit.LivekitModels.ParticipantInfo.State;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import retrofit2.Call;
@@ -12,6 +14,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -36,6 +39,8 @@ public class LiveRoomClient {
         }
     }
 
+    public record Participant(Connection connection, String sid, long joinedAtMs, boolean active) {}
+
     public boolean isConfigured() {
         return client != null;
     }
@@ -47,7 +52,38 @@ public class LiveRoomClient {
         return client;
     }
 
+    public List<Long> listSessionIds() {
+        var response = execute(requireClient().listRooms());
+        var rooms = response.body();
+        if (!response.isSuccessful() || rooms == null) {
+            throw new IllegalStateException("LiveKit 방 목록 조회 실패: HTTP " + response.code());
+        }
+        return rooms.stream()
+                .map(room -> LiveKitNames.parseSessionId(room.getName()))
+                .filter(Objects::nonNull)
+                .toList();
+    }
+
+    public List<Participant> listParticipants(long sessionId) {
+        var result = new ArrayList<Participant>();
+        for (var participant : participants(sessionId)) {
+            var connection = LiveKitNames.parseConnection(participant.getIdentity());
+            if (connection != null && participant.getState() != State.DISCONNECTED) {
+                result.add(new Participant(connection, participant.getSid(), participant.getJoinedAtMs(),
+                        participant.getState() == State.ACTIVE));
+            }
+        }
+        return result;
+    }
+
     public List<Connection> listConnections(long sessionId) {
+        return participants(sessionId).stream()
+                .map(participant -> LiveKitNames.parseConnection(participant.getIdentity()))
+                .filter(Objects::nonNull)
+                .toList();
+    }
+
+    private List<ParticipantInfo> participants(long sessionId) {
         var response = execute(requireClient().listParticipants(LiveKitNames.roomName(sessionId)));
         if (response.code() == 404) {
             return List.of();
@@ -56,10 +92,7 @@ public class LiveRoomClient {
         if (participants == null) {
             throw new IllegalStateException("LiveKit 참가자 목록 응답에 본문이 없습니다.");
         }
-        return participants.stream()
-                .map(participant -> LiveKitNames.parseConnection(participant.getIdentity()))
-                .filter(Objects::nonNull)
-                .toList();
+        return participants;
     }
 
     public void remove(long sessionId, Connection connection) {
