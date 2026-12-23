@@ -345,14 +345,21 @@ def detail_blocks(results, statuses, carried, others, majors, base):
 
 
 def trim_details(blocks, excess):
-    for category in ("detail", "change", "major"):
+    for category in ("detail", "change", "major", "blocker"):
         for i in reversed(range(len(blocks))):
             if excess <= 0:
                 return excess
             kind, text = blocks[i]
-            if kind == category:
+            if kind != category:
+                continue
+            if kind in ("detail", "change"):
                 excess -= len(text) + 2
                 blocks[i] = (kind, "")
+            else:
+                # 다음 검증이 미완료일 때 이 댓글에서 지적을 다시 읽는다.
+                short = text.partition("\n- 영향:")[0]
+                excess -= len(text) - len(short)
+                blocks[i] = (kind, short)
     return excess
 
 
@@ -373,7 +380,7 @@ def format_comment(top, blocks, minors):
             if not minors:
                 excess -= wrapper
         if trim_details(blocks, excess) > 0:
-            note = "길이 제한으로 Blocker 지적의 뒷부분도 생략했습니다."
+            note = "길이 제한으로 상세 설명의 뒷부분을 잘랐습니다."
         if len(start) + len(note) + 2 > MAX_COMMENT:
             end = heading + "\n\n길이 제한으로 요약 일부와 상세 설명을 생략했습니다."
             return start[:MAX_COMMENT - len(end)].rsplit("\n", 1)[0].rstrip() + end
