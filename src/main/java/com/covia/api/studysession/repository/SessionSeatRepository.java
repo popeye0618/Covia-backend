@@ -45,9 +45,14 @@ public class SessionSeatRepository {
         return text == null ? null : UUID.fromString(text);
     }
 
-    public Optional<UUID> findReservation(long sessionId, long userId) {
-        return db.sql("select reservation_id from session_entry_seats where session_id=? and user_id=?")
-                .params(sessionId, userId).query(String.class).optional().map(UUID::fromString);
+    public record Reservation(UUID id, boolean pending) {}
+
+    public Optional<Reservation> findReservation(long sessionId, long userId) {
+        return db.sql("""
+                select reservation_id, expires_at is not null and expires_at > utc_timestamp(6) as pending
+                from session_entry_seats where session_id=? and user_id=?
+                """).params(sessionId, userId).query((row, index) -> new Reservation(
+                UUID.fromString(row.getString("reservation_id")), row.getBoolean("pending"))).optional();
     }
 
     public LocalDateTime nowUtc() {
@@ -90,8 +95,8 @@ public class SessionSeatRepository {
         return false;
     }
 
-    public void releaseMember(long sessionId, long userId) {
-        db.sql(RELEASE_MEMBER).params(sessionId, userId).update();
+    public boolean releaseMember(long sessionId, long userId) {
+        return db.sql(RELEASE_MEMBER).params(sessionId, userId).update() == 1;
     }
 
     public boolean release(long sessionId, long userId, UUID reservationId) {
