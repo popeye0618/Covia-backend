@@ -9,6 +9,7 @@ import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.repository.LiveDisconnectTasks;
 import com.covia.api.studysession.repository.SessionSeatRepository;
 import com.covia.api.studysession.repository.SessionSeatRepository.ConfirmedSeat;
+import com.covia.api.studysession.repository.SessionSeatRepository.RecordedConnection;
 import com.covia.api.studysession.repository.StudySessionRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -17,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Duration;
 import java.time.ZoneOffset;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -78,12 +80,22 @@ public class SessionLiveEntryService {
 
     @Transactional
     public boolean confirmReservation(long userId, long studyId, long sessionId, UUID reservationId, long joinedAtMs) {
+        return confirmReservation(userId, studyId, sessionId, reservationId, joinedAtMs, false);
+    }
+
+    @Transactional
+    boolean confirmListedParticipant(long userId, long studyId, long sessionId, UUID reservationId, long joinedAtMs) {
+        return confirmReservation(userId, studyId, sessionId, reservationId, joinedAtMs, true);
+    }
+
+    private boolean confirmReservation(long userId, long studyId, long sessionId, UUID reservationId, long joinedAtMs,
+                                       boolean fromList) {
         var session = sessionAccess.lockForLiveEntry(userId, studyId, sessionId);
         if (session.status() != SessionStatus.IN_PROGRESS) {
             return false;
         }
         requireNotBanned(sessionId, userId);
-        return seats.confirm(sessionId, userId, reservationId, joinedAtMs);
+        return seats.confirm(sessionId, userId, reservationId, joinedAtMs, fromList);
     }
 
     @Transactional
@@ -96,8 +108,8 @@ public class SessionLiveEntryService {
         return seats.holdIfUnchanged(seat);
     }
 
-    boolean isHeldForConnection(long userId, long sessionId, UUID reservationId, long joinedAtMs) {
-        return seats.isHeldForConnection(sessionId, userId, reservationId, joinedAtMs);
+    public Optional<RecordedConnection> findRecordedConnection(long userId, long sessionId, UUID reservationId) {
+        return seats.findRecordedConnection(sessionId, userId, reservationId);
     }
 
     @Transactional

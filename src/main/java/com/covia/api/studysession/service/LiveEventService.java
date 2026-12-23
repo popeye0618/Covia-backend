@@ -13,7 +13,7 @@ import java.util.UUID;
 
 @Service
 public class LiveEventService {
-    enum JoinResult { CONFIRMED, ALREADY_LEFT, DISCONNECT_REQUESTED }
+    enum JoinResult { CONFIRMED, IGNORED, DISCONNECT_REQUESTED }
 
     private final SessionLiveEntryService seats;
     private final StudySessionRepository sessions;
@@ -56,12 +56,26 @@ public class LiveEventService {
     }
 
     JoinResult participantJoined(long sessionId, Connection connection, String sid, long joinedAtMs, boolean fromList) {
-        if (confirm(connection.userId(), sessionId, connection.reservationId(), joinedAtMs)) {
-            return JoinResult.CONFIRMED;
+        long userId = connection.userId();
+        var reservationId = connection.reservationId();
+        boolean rejected = false;
+        try {
+            if (confirm(userId, sessionId, reservationId, joinedAtMs, fromList)) {
+                return JoinResult.CONFIRMED;
+            }
+        } catch (BizException e) {
+            rejected = true;
         }
-        // 종료 알림 뒤에도 목록에 잠시 남는다. 내보내면 같은 예약으로 다시 접속한 회원이 끊길 수 있다.
-        if (fromList && seats.isHeldForConnection(connection.userId(), sessionId, connection.reservationId(), joinedAtMs)) {
-            return JoinResult.ALREADY_LEFT;
+
+        // 잠금이 풀린 뒤 다른 서버가 같은 접속을 확정했을 수 있다.
+        var current = seats.findRecordedConnection(userId, sessionId, reservationId).orElse(null);
+        if (current != null) {
+            if (!rejected && current.confirmedAt(joinedAtMs)) {
+                return JoinResult.CONFIRMED;
+            }
+            if (!current.confirmed() && current.blocksUpdate(joinedAtMs, fromList)) {
+                return JoinResult.IGNORED;
+            }
         }
         rooms.disconnect(sessionId, connection, sid);
         return JoinResult.DISCONNECT_REQUESTED;
@@ -81,15 +95,13 @@ public class LiveEventService {
         }
     }
 
-    private boolean confirm(long userId, long sessionId, UUID reservationId, long joinedAtMs) {
+    private boolean confirm(long userId, long sessionId, UUID reservationId, long joinedAtMs, boolean fromList) {
         var studyId = sessions.findStudyId(sessionId);
         if (studyId.isEmpty()) {
             return false;
         }
-        try {
-            return seats.confirmReservation(userId, studyId.get(), sessionId, reservationId, joinedAtMs);
-        } catch (BizException e) {
-            return false;
-        }
+        return fromList
+                ? seats.confirmListedParticipant(userId, studyId.get(), sessionId, reservationId, joinedAtMs)
+                : seats.confirmReservation(userId, studyId.get(), sessionId, reservationId, joinedAtMs);
     }
 }
