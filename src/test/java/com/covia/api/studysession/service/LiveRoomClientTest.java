@@ -2,9 +2,11 @@ package com.covia.api.studysession.service;
 
 import com.covia.api.studysession.LiveTokenVerifier;
 import com.covia.api.studysession.service.LiveRoomClient.Connection;
+import com.covia.api.studysession.service.LiveRoomClient.Participant;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import livekit.LivekitModels;
+import livekit.LivekitModels.ParticipantInfo.State;
 import livekit.LivekitRoom;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
@@ -42,11 +44,13 @@ class LiveRoomClientTest {
     private static final String KEY = "test-only-api-key";
     private static final String SECRET = "test-only-api-secret-that-is-not-used-anywhere-else";
     private static final String LIST = "ListParticipants";
+    private static final String ROOMS = "ListRooms";
     private static final String LOOKUP = "GetParticipant";
     private static final String REMOVAL = "RemoveParticipant";
     private static final String DELETION = "DeleteRoom";
     private static final String SID = "PA_CYMyxsdk7oaa";
-    private static final List<String> REQUESTS = List.of(LIST, LOOKUP, REMOVAL, DELETION);
+    private static final long JOINED_AT_MS = 1_797_987_854_195L;
+    private static final List<String> REQUESTS = List.of(LIST, ROOMS, LOOKUP, REMOVAL, DELETION);
     private static final Connection CONNECTION = new Connection(11, UUID.randomUUID());
     private static final Connection SAME_MEMBER = new Connection(11, UUID.randomUUID());
     private static final Connection OTHER_MEMBER = new Connection(12, UUID.randomUUID());
@@ -64,8 +68,11 @@ class LiveRoomClientTest {
 
     /** 방 session-33에 CONNECTION이 SID로 접속해 있는 LiveKit이다. */
     private final Map<String, Reply> replies = new ConcurrentHashMap<>(
-            Map.of(LIST, OK, LOOKUP, OK, REMOVAL, OK, DELETION, OK));
+            Map.of(LIST, OK, ROOMS, OK, LOOKUP, OK, REMOVAL, OK, DELETION, OK));
     private final List<String> participants = new CopyOnWriteArrayList<>(List.of(identity(CONNECTION)));
+    /** 따로 정하지 않은 참가자는 ACTIVE다. */
+    private final Map<String, State> states = new ConcurrentHashMap<>();
+    private final List<String> roomNames = new CopyOnWriteArrayList<>();
     private final List<String> removed = new CopyOnWriteArrayList<>();
     private final List<String> deletedRooms = new CopyOnWriteArrayList<>();
     private final List<String> authorizations = new CopyOnWriteArrayList<>();
@@ -166,7 +173,7 @@ class LiveRoomClientTest {
     }
 
     @ParameterizedTest
-    @CsvSource({LIST + "," + SILENT, LOOKUP + "," + SILENT, REMOVAL + "," + SILENT, DELETION + "," + SILENT, LOOKUP + "," + ENDLESS})
+    @CsvSource({LIST + "," + SILENT, ROOMS + "," + SILENT, LOOKUP + "," + SILENT, REMOVAL + "," + SILENT, DELETION + "," + SILENT, LOOKUP + "," + ENDLESS})
     void requestWithoutACompleteResponseIsAbandonedAsATimeout(String request, int behavior) {
         replies.put(request, new Reply(behavior, null));
 
@@ -214,6 +221,60 @@ class LiveRoomClientTest {
             assertThatThrownBy(() -> client.disconnect(33, CONNECTION, SID)).isInstanceOf(Exception.class);
         }
         assertThat(removed).isEmpty();
+    }
+
+    /** 아직 접속 중인 참가자는 목록에 있지만 ACTIVE와 구분하고, 이미 끊긴 참가자는 없는 것으로 본다. */
+    @Test
+    void participantsAreListedWithTheirConnectionAndWhetherTheyAreActive() {
+        var disconnected = new Connection(13, UUID.randomUUID());
+        var joining = new Connection(14, UUID.randomUUID());
+        participants.addAll(List.of(identity(OTHER_MEMBER), identity(disconnected), identity(joining), "guest-11"));
+        states.putAll(Map.of(identity(OTHER_MEMBER), State.JOINED, identity(disconnected), State.DISCONNECTED,
+                identity(joining), State.JOINING));
+
+        assertThat(client.listParticipants(33)).containsExactlyInAnyOrder(
+                new Participant(CONNECTION, SID, JOINED_AT_MS, true),
+                new Participant(OTHER_MEMBER, SID, JOINED_AT_MS, false),
+                new Participant(joining, SID, JOINED_AT_MS, false));
+        assertThat(client.listConnections(33)).as("끊기 작업은 상태와 관계없이 모두 확인한다")
+                .containsExactlyInAnyOrder(CONNECTION, OTHER_MEMBER, disconnected, joining);
+    }
+
+    @Test
+    void emptyOrMissingRoomHasNoParticipants() {
+        participants.clear();
+
+        assertThat(client.listParticipants(33)).isEmpty();
+        assertThat(client.listParticipants(34)).isEmpty();
+    }
+
+    /** 빈 목록으로 보면 접속해 있는 회원의 자리를 비우게 된다. */
+    @Test
+    void participantsThatCannotBeListedAreReported() {
+        for (var reply : List.of(NO_CONTENT, new Reply(500, "{\"code\":\"internal\",\"msg\":\"test\"}"),
+                new Reply(404, "{\"code\":\"bad_route\",\"msg\":\"route not_found\"}"))) {
+            replies.put(LIST, reply);
+            assertThatThrownBy(() -> client.listParticipants(33)).isInstanceOf(Exception.class);
+        }
+    }
+
+    @Test
+    void onlyRoomsOfSessionsAreListed() {
+        assertThat(client.listSessionIds()).isEmpty();
+
+        roomNames.addAll(List.of("lobby", "session-33", "session-", "session-33a", "session-034", "session-0",
+                "session-99999999999999999999", "my-session-35", "session-36"));
+
+        assertThat(client.listSessionIds()).containsExactlyInAnyOrder(33L, 36L);
+    }
+
+    /** 목록 조회에는 없는 대상이라는 뜻이 없으므로 not_found도 실패다. */
+    @Test
+    void roomsThatCannotBeListedAreReported() {
+        for (var reply : List.of(NO_CONTENT, NOT_FOUND)) {
+            replies.put(ROOMS, reply);
+            assertThatThrownBy(() -> client.listSessionIds()).isInstanceOf(Exception.class);
+        }
     }
 
     @Test
@@ -269,6 +330,7 @@ class LiveRoomClientTest {
     private ThrowingCallable commandUsing(String request) {
         return switch (request) {
             case LIST -> () -> client.listConnections(33);
+            case ROOMS -> () -> client.listSessionIds();
             case LOOKUP -> () -> client.disconnect(33, CONNECTION, SID);
             case REMOVAL -> () -> client.remove(33, CONNECTION);
             default -> () -> client.deleteRoom(33);
@@ -301,8 +363,13 @@ class LiveRoomClientTest {
                     return;
                 }
                 var list = LivekitRoom.ListParticipantsResponse.newBuilder();
-                participants.forEach(identity -> list.addParticipants(
-                        LivekitModels.ParticipantInfo.newBuilder().setSid(SID).setIdentity(identity)));
+                participants.forEach(identity -> list.addParticipants(LivekitModels.ParticipantInfo.newBuilder()
+                        .setSid(SID).setIdentity(identity).setState(states.getOrDefault(identity, State.ACTIVE))
+                        .setJoinedAt(JOINED_AT_MS / 1000).setJoinedAtMs(JOINED_AT_MS)));
+                send(exchange, 200, "application/protobuf", list.build().toByteArray());
+            } else if (request.equals(ROOMS)) {
+                var list = LivekitRoom.ListRoomsResponse.newBuilder();
+                roomNames.forEach(name -> list.addRooms(LivekitModels.Room.newBuilder().setName(name)));
                 send(exchange, 200, "application/protobuf", list.build().toByteArray());
             } else if (request.equals(LOOKUP)) {
                 var target = LivekitRoom.RoomParticipantIdentity.parseFrom(body);

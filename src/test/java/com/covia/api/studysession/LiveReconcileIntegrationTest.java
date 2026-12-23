@@ -1,0 +1,838 @@
+package com.covia.api.studysession;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxyUtil;
+import ch.qos.logback.core.read.ListAppender;
+import com.covia.api.study.service.StudyService;
+import com.covia.api.studysession.dto.SessionSeatDecision;
+import com.covia.api.studysession.error.SessionErrorCode;
+import com.covia.api.studysession.service.LiveEventService;
+import com.covia.api.studysession.service.LiveReconcileService;
+import com.covia.api.studysession.service.LiveRoomClient;
+import com.covia.api.studysession.service.LiveRoomClient.Connection;
+import com.covia.api.studysession.service.LiveRoomClient.Participant;
+import com.covia.api.studysession.service.SessionLiveEntryService;
+import com.covia.api.studysession.service.SessionService;
+import com.zaxxer.hikari.HikariDataSource;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.BeanFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.config.FixedDelayTask;
+import org.springframework.scheduling.config.ScheduledTaskHolder;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.io.UncheckedIOException;
+import java.net.ConnectException;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * LiveKit의 실제 접속은 {@link #liveKit}에, 서버가 아는 접속은 DB의 자리에 있다. 알림은 {@link #joined}와
+ * {@link #left}로 보낼 때만 온다. 보정은 DB의 모든 회차를 다루므로 이 테스트가 만든 회차의 결과만 확인한다.
+ */
+@SpringBootTest(properties = {
+        "app.study-session.start-enabled=true",
+        "app.study.lifecycle-enabled=true",
+        "app.livekit.url=wss://live.example.test",
+        "app.livekit.api-key=" + LiveWebhookApiIntegrationTest.KEY,
+        "app.livekit.api-secret=" + LiveWebhookApiIntegrationTest.SECRET
+})
+// 예약 실행이 끼어들면 비교하는 순서를 정할 수 없으므로 멈추고 직접 실행한다.
+@MockitoBean(types = TaskScheduler.class)
+class LiveReconcileIntegrationTest {
+    private static final AtomicLong CLOCK = new AtomicLong(1_797_987_854_195L);
+
+    @Autowired JdbcTemplate db;
+    @Autowired TransactionTemplate transactions;
+    @Autowired StudyService studies;
+    @Autowired SessionService sessions;
+    @Autowired SessionLiveEntryService liveEntry;
+    @Autowired LiveEventService events;
+    @Autowired LiveReconcileService reconciler;
+    @Autowired BeanFactory beans;
+    @MockitoBean LiveRoomClient rooms;
+    private LiveFixture fixture;
+    private long leader;
+    private long member;
+    private long study;
+    private long session;
+    private final Map<Long, List<Participant>> liveKit = new ConcurrentHashMap<>();
+    /** 받은 LiveKit 요청과, 그 요청을 보내는 동안 DB 연결이나 트랜잭션을 잡고 있었는지. */
+    private final Map<String, Boolean> holdingDatabase = new ConcurrentHashMap<>();
+
+    @BeforeEach
+    void prepare() {
+        fixture = new LiveFixture(beans);
+        leader = fixture.leader;
+        study = fixture.createStudy();
+        member = fixture.addMember(study);
+        session = fixture.startSession(study);
+
+        when(rooms.isConfigured()).thenReturn(true);
+        when(rooms.listSessionIds()).thenAnswer(call -> {
+            requested("listSessionIds");
+            return List.copyOf(liveKit.keySet());
+        });
+        when(rooms.listParticipants(anyLong())).thenAnswer(call -> {
+            requested("listParticipants");
+            return participants(call.getArgument(0));
+        });
+        doAnswer(call -> {
+            requested("disconnect");
+            liveKit.getOrDefault(call.<Long>getArgument(0), new CopyOnWriteArrayList<>()).removeIf(participant ->
+                    participant.connection().equals(call.getArgument(1)) && participant.sid().equals(call.getArgument(2)));
+            return null;
+        }).when(rooms).disconnect(anyLong(), any(), any());
+        doAnswer(call -> {
+            requested("deleteRoom");
+            return liveKit.remove(call.<Long>getArgument(0));
+        }).when(rooms).deleteRoom(anyLong());
+    }
+
+    @AfterEach
+    void clean() {
+        fixture.clean();
+    }
+
+    /** 확정하지 않으면 예약이 만료돼, 접속해 있는 회원의 자리를 다른 회원이 가져간다. */
+    @Test
+    void missedJoinIsConfirmedSoThatTheSeatIsNotGivenAwayWhenTheReservationWouldHaveExpired() throws Exception {
+        var missed = connectWithoutEvent(member);
+        fillOtherSeats();
+
+        reconciler.reconcile();
+
+        assertConfirmed(missed);
+        passTwoMinutes();
+        assertRoomFull(fixture.addMember(study));
+    }
+
+    @Test
+    void onlyConnectionsThatCannotBeConfirmedAreRemoved() throws Exception {
+        connectWithoutEvent(member);
+        fixture.expireAfterSeconds(session, member, -1);
+        var tookTheSeat = connect(leader);
+        var oldDevice = connect(fixture.addMember(study));
+        var newDevice = switchDevice(oldDevice);
+        enterLiveKit(newDevice);
+        joined(newDevice);
+        var leftTheStudy = connect(fixture.addMember(study));
+        studies.leave(leftTheStudy.connection().userId(), study);
+        var banned = connectWithoutEvent(fixture.addMember(study));
+        db.update("insert into session_entry_bans(session_id, user_id) values (?,?)", session, banned.connection().userId());
+        var missed = connectWithoutEvent(fixture.addMember(study));
+        var expired = connectWithoutEvent(fixture.addMember(study));
+        fixture.expireAfterSeconds(session, expired.connection().userId(), -1);
+
+        reconciler.reconcile();
+
+        assertThat(participants(session)).containsExactlyInAnyOrder(tookTheSeat, newDevice, missed);
+        assertConfirmed(tookTheSeat);
+        assertConfirmed(newDevice);
+        assertConfirmed(missed);
+    }
+
+    @Test
+    void missedLeaveHoldsTheSeatForTwoMinutesAndThenLetsAnotherMemberIn() throws Exception {
+        var gone = connect(member);
+        fillOtherSeats();
+        leaveLiveKit(gone);
+        long waiting = fixture.addMember(study);
+
+        var before = utcNow();
+        reconciler.reconcile();
+        var after = utcNow();
+
+        assertThat(db.queryForObject("select expires_at from session_entry_seats where session_id=? and user_id=?",
+                LocalDateTime.class, session, member)).isBetween(before.plusMinutes(2), after.plusMinutes(2));
+        assertRoomFull(waiting);
+
+        var held = seats(session);
+        reconciler.reconcile();
+        assertThat(seats(session)).as("다시 비교해도 맡아 두는 시간은 늘어나지 않는다").isEqualTo(held);
+
+        passTwoMinutes();
+        connect(waiting);
+        assertThat(seats(session)).extracting("user_id").contains(waiting).doesNotContain(member);
+    }
+
+    @Test
+    void memberWhoseLeaveWasMissedCanReturnToTheHeldSeat() throws Exception {
+        var gone = connect(member);
+        fillOtherSeats();
+        leaveLiveKit(gone);
+        reconciler.reconcile();
+
+        var device = UUID.fromString((String) seatOf(gone).get("device_id"));
+        assertThat(liveEntry.join(member, study, session, false, device, null)).isInstanceOfSatisfying(
+                SessionSeatDecision.Reserved.class,
+                seat -> assertThat(seat.reservationId()).isEqualTo(gone.connection().reservationId()));
+        var returned = reconnected(gone);
+        enterLiveKit(returned);
+        joined(returned);
+
+        assertConfirmed(returned);
+        assertThat(participants(session)).contains(returned);
+    }
+
+    /** LiveKit이 재시작하면 방 목록이 비고, 없는 방의 참가자 목록도 비어 있다. */
+    @Test
+    void seatsAreHeldInEverySessionWhoseRoomDisappeared() throws Exception {
+        long other = startOtherSession();
+        var here = connect(member, session);
+        var there = connect(member, other);
+        liveKit.clear();
+
+        reconciler.reconcile();
+
+        assertHeld(here, session);
+        assertHeld(there, other);
+    }
+
+    @Test
+    void participantsStillJoiningAreNeitherJudgedNorTreatedAsAbsent() throws Exception {
+        var connected = connect(leader);
+        leaveLiveKit(connected);
+        enterLiveKit(joining(reconnected(connected)));
+        enterLiveKit(joining(reserve(member)));
+        long leaver = fixture.addMember(study);
+        enterLiveKit(joining(reserve(leaver)));
+        studies.leave(leaver, study);
+        var seats = seats(session);
+        var participants = participants(session);
+
+        reconciler.reconcile();
+
+        assertThat(seats(session)).isEqualTo(seats);
+        assertThat(participants(session)).isEqualTo(participants);
+    }
+
+    /** 끊겼다가 다시 접속하는 동안의 알림을 모두 놓쳤다. */
+    @Test
+    void newerConnectionOfTheSameReservationReplacesTheOlderOne() throws Exception {
+        var older = connect(member);
+        var newer = reconnected(older);
+        leaveLiveKit(older);
+        enterLiveKit(newer);
+
+        reconciler.reconcile();
+        assertConfirmed(newer);
+
+        left(older, "PARTICIPANT_REMOVED");
+        assertConfirmed(newer);
+    }
+
+    @Test
+    void oldDeviceLeftInTheRoomDoesNotCountAsTheNewDevice() throws Exception {
+        var old = connect(member);
+        var current = switchDevice(old);
+        joined(current);
+
+        reconciler.reconcile();
+
+        assertHeld(current, session);
+        assertThat(participants(session)).isEmpty();
+    }
+
+    /** V18 이전에 확정된 자리에는 연결 기록이 없다. */
+    @Test
+    void seatsConfirmedBeforeConnectionsWereRecordedAreReconciled() throws Exception {
+        var present = connect(leader);
+        var gone = connect(member);
+        db.update("update session_entry_seats set connection_joined_at_ms=null where session_id=?", session);
+        leaveLiveKit(gone);
+
+        reconciler.reconcile();
+
+        assertConfirmed(present);
+        assertHeld(gone, session);
+    }
+
+    private enum Change {
+        JOINED, RECONNECTED, DISCONNECTED, REMOVED, SEAT_TAKEN, SWITCHED_DEVICE, LEFT_THE_ROOM, RECONCILED_BY_ANOTHER_SERVER
+    }
+
+    static Stream<Arguments> changesDuringTheLookup() {
+        return Stream.of(Change.values()).flatMap(change -> Stream.of(true, false)
+                .map(listed -> Arguments.of(change, listed)));
+    }
+
+    /**
+     * 참가자 목록은 바뀌기 직전의 상태다. 목록에 있으면 참가 알림을 놓친 접속이라 확정하려 하고, 없으면 종료 알림을
+     * 놓친 접속이라 자리를 맡아 두려 한다. 어느 쪽이든 그사이 바뀐 자리와 접속이 그대로 남아야 한다.
+     */
+    @ParameterizedTest(name = "{0}, 목록에 있음: {1}")
+    @MethodSource("changesDuringTheLookup")
+    void changeDuringTheLookupIsNotOverwritten(Change change, boolean listed) throws Exception {
+        liveKit.put(session, new CopyOnWriteArrayList<>());
+        var connection = reserve(member);
+        if (listed) {
+            enterLiveKit(connection);
+        } else if (change != Change.JOINED) {
+            joined(connection);
+        }
+        var listedBefore = participants(session);
+        var changing = new AtomicBoolean();
+        var seats = new AtomicReference<List<Map<String, Object>>>();
+        var connected = new AtomicReference<List<Participant>>();
+        when(rooms.listParticipants(session)).thenAnswer(call -> {
+            if (changing.getAndSet(true)) {
+                return participants(session);
+            }
+            connected.set(change(change, connection));
+            seats.set(seats(session));
+            return listedBefore;
+        });
+
+        reconciler.reconcile();
+
+        assertThat(seats.get()).as("조회하는 사이 자리가 바뀌었다").isNotNull();
+        assertThat(seats(session)).isEqualTo(seats.get());
+        assertThat(participants(session)).isEqualTo(connected.get());
+    }
+
+    /** 접속해 있어야 할 참가자를 돌려준다. */
+    private List<Participant> change(Change change, Participant connection) throws Exception {
+        switch (change) {
+            case JOINED -> {
+                leaveLiveKit(connection);
+                enterLiveKit(connection);
+                joined(connection);
+                return List.of(connection);
+            }
+            case RECONNECTED -> {
+                var newer = reconnected(connection);
+                leaveLiveKit(connection);
+                enterLiveKit(newer);
+                left(connection, "DUPLICATE_IDENTITY");
+                joined(newer);
+                return List.of(newer);
+            }
+            case DISCONNECTED -> {
+                leaveLiveKit(connection);
+                left(connection, "CONNECTION_TIMEOUT");
+            }
+            case REMOVED -> {
+                leaveLiveKit(connection);
+                left(connection, "PARTICIPANT_REMOVED");
+            }
+            case SEAT_TAKEN -> {
+                leaveLiveKit(connection);
+                left(connection, "PARTICIPANT_REMOVED");
+                return List.of(connect(leader));
+            }
+            case SWITCHED_DEVICE -> switchDevice(connection);
+            case LEFT_THE_ROOM -> liveEntry.leave(member, study, session, connection.connection().reservationId());
+            case RECONCILED_BY_ANOTHER_SERVER -> {
+                reconciler.reconcile();
+                return participants(session);
+            }
+        }
+        return List.of();
+    }
+
+    /** 방 목록에 아직 없던 방이다. 방 목록만 보고 참가자가 없다고 보면 막 접속한 회원의 자리를 놓는다. */
+    @Test
+    void firstMemberWhoJoinsWhileTheRoomsAreListedKeepsTheSeat() {
+        var first = new AtomicReference<Participant>();
+        when(rooms.listSessionIds()).thenAnswer(call -> {
+            first.set(connect(member));
+            return List.of();
+        });
+
+        reconciler.reconcile();
+
+        assertConfirmed(first.get());
+    }
+
+    @Test
+    void sameConnectionFoundAgainAfterAWronglyEmptyListIsConfirmedAgain() throws Exception {
+        var connection = connect(member);
+        when(rooms.listParticipants(session)).thenReturn(List.of());
+        reconciler.reconcile();
+        assertHeld(connection, session);
+
+        when(rooms.listParticipants(session)).thenAnswer(call -> participants(session));
+        reconciler.reconcile();
+
+        assertConfirmed(connection);
+        assertThat(participants(session)).containsExactly(connection);
+    }
+
+    /** LiveKit은 종료 알림을 보낸 직후에도 나간 참가자를 잠깐 목록에 남긴다. */
+    @Test
+    void connectionEndedByAnEventIsNotRevivedWhileItLingersInTheList() throws Exception {
+        var ended = connect(member);
+        left(ended, "CONNECTION_TIMEOUT");
+        var held = seats(session);
+
+        for (var listed : List.of(List.of(ended), List.<Participant>of(), List.of(ended))) {
+            when(rooms.listParticipants(session)).thenReturn(listed);
+            reconciler.reconcile();
+            assertThat(seats(session)).as("참가자 목록: %s", listed).isEqualTo(held);
+        }
+    }
+
+    @Test
+    void lateJoinEventKeepsTheSeatThatWasAlreadyConfirmed() throws Exception {
+        var missed = connectWithoutEvent(member);
+        reconciler.reconcile();
+
+        joined(missed);
+
+        assertConfirmed(missed);
+        assertThat(participants(session)).containsExactly(missed);
+    }
+
+    @Test
+    void lateRemovalEventFreesTheHeldSeat() throws Exception {
+        var gone = connect(member);
+        leaveLiveKit(gone);
+        reconciler.reconcile();
+
+        left(gone, "PARTICIPANT_REMOVED");
+
+        assertThat(seats(session)).extracting("user_id").doesNotContain(member);
+    }
+
+    @Test
+    void lateDisconnectionEventNeitherExtendsTheHeldSeatNorLetsTheEndedConnectionBack() throws Exception {
+        var gone = connect(member);
+        leaveLiveKit(gone);
+        reconciler.reconcile();
+        var expiresAt = seatOf(gone).get("expires_at");
+
+        left(gone, "CONNECTION_TIMEOUT");
+        enterLiveKit(gone);
+        reconciler.reconcile();
+
+        assertThat(expiresAt).isNotNull();
+        assertThat(seatOf(gone)).containsEntry("expires_at", expiresAt);
+    }
+
+    @Test
+    void onlyRoomsOfEndedSessionsAreDeleted() throws Exception {
+        long ended = startOtherSession();
+        var oldToken = connect(member, ended);
+        sessions.end(leader, studyOf(ended), ended);
+        // 서버가 방을 지운 뒤 만료 전 토큰으로 다시 들어오면 방이 다시 생긴다.
+        liveKit.put(ended, new CopyOnWriteArrayList<>(List.of(reconnected(oldToken))));
+        long unknown = Long.MAX_VALUE;
+        var elsewhere = connection(member, UUID.randomUUID());
+        liveKit.put(unknown, new CopyOnWriteArrayList<>(List.of(elsewhere)));
+        liveKit.put(session, new CopyOnWriteArrayList<>());
+
+        reconciler.reconcile();
+
+        assertThat(liveKit).containsOnlyKeys(session, unknown);
+        assertThat(participants(unknown)).containsExactly(elsewhere);
+    }
+
+    @Test
+    void failureToListTheRoomsIsNotAnEmptyListAndIsLoggedOnce() throws Exception {
+        leaveLiveKit(connect(member));
+        var seats = seats(session);
+        when(rooms.listSessionIds()).thenThrow(
+                new UncheckedIOException("LiveKit 요청 실패", new ConnectException("Connection refused")));
+
+        var warnings = logsWhileReconciling(Level.WARN);
+
+        assertThat(seats(session)).isEqualTo(seats);
+        assertThat(warnings).singleElement().asString().contains("ConnectException", "Connection refused");
+    }
+
+    /** 처리 순서와 관계없이 실패한 회차의 앞뒤에 다른 회차가 있게 한다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void failureOfOneSessionChangesNothingThereAndDoesNotStopTheOthers(boolean lookup) throws Exception {
+        long failing = startOtherSession();
+        long last = startOtherSession();
+        var error = new UncheckedIOException("LiveKit 요청 실패", new ConnectException("Connection refused"));
+        connect(member, failing);
+        if (lookup) {
+            doThrow(error).when(rooms).listParticipants(failing);
+        } else {
+            sessions.end(leader, studyOf(failing), failing);
+            doThrow(error).when(rooms).deleteRoom(failing);
+        }
+        var seats = seats(failing);
+        var first = connectWithoutEvent(member, session);
+        var second = connectWithoutEvent(member, last);
+
+        var warnings = logsWhileReconciling(Level.WARN);
+
+        assertThat(seats(failing)).isEqualTo(seats);
+        assertConfirmed(first, session);
+        assertConfirmed(second, last);
+        assertThat(warnings).filteredOn(mentions(failing)).singleElement().asString()
+                .contains("ConnectException", "Connection refused");
+    }
+
+    @Test
+    void failureToRemoveOneParticipantDoesNotStopTheOthers() throws Exception {
+        leaveLiveKit(connect(leader));
+        var before = connectWithoutEvent(fixture.addMember(study));
+        var failing = connectWithoutSeat(member);
+        connectWithoutSeat(fixture.addMember(study));
+        var after = connectWithoutEvent(fixture.addMember(study));
+        doThrow(new UncheckedIOException("LiveKit 요청 실패", new ConnectException("Connection refused")))
+                .when(rooms).disconnect(eq(session), eq(failing.connection()), any());
+
+        var warnings = logsWhileReconciling(Level.WARN);
+
+        assertConfirmed(before);
+        assertConfirmed(after);
+        assertThat(participants(session)).containsExactlyInAnyOrder(before, failing, after);
+        assertThat(seats(session)).filteredOn("user_id", leader).extracting("expires_at").doesNotContainNull();
+        assertThat(warnings).filteredOn(mentions(session, member)).singleElement().asString()
+                .contains("ConnectException", "Connection refused");
+    }
+
+    /** DB 오류를 자격 없음으로 보면 정당하게 접속한 회원을 내보낸다. */
+    @Test
+    void databaseFailureWhileConfirmingNeitherRemovesTheMemberNorStopsTheOthers() throws Exception {
+        var before = connectWithoutEvent(leader);
+        var failing = connectWithoutEvent(member);
+        var after = connectWithoutEvent(fixture.addMember(study));
+        var pending = seatOf(failing);
+        List<String> warnings;
+
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            warnings = transactions.execute(status -> {
+                db.queryForObject("select id from users where id=? for update", Long.class, member);
+                var reconciling = worker.submit(() -> logsWhileReconciling(Level.WARN));
+                // 이 회원의 확정이 잠금을 기다리기 시작하면 그 조회만 취소해 DB 오류를 낸다.
+                var waiting = await().pollInSameThread().pollInterval(Duration.ofMillis(20)).atMost(Duration.ofSeconds(10))
+                        .failFast("회원의 잠금을 기다리지 않고 끝났다", reconciling::isDone)
+                        .until(() -> db.queryForList("""
+                                select t.processlist_id from performance_schema.data_lock_waits w
+                                join performance_schema.threads t on t.thread_id=w.requesting_thread_id
+                                where w.blocking_thread_id=ps_current_thread_id()
+                                """, Long.class), found -> !found.isEmpty());
+                db.execute("kill query " + waiting.getFirst());
+                assertThat(reconciling).succeedsWithin(Duration.ofSeconds(10));
+                return reconciling.resultNow();
+            });
+        }
+
+        assertThat(participants(session)).containsExactlyInAnyOrder(before, failing, after);
+        assertThat(seatOf(failing)).isEqualTo(pending);
+        assertConfirmed(before);
+        assertConfirmed(after);
+        assertThat(warnings).anyMatch(mentions(session, member));
+    }
+
+    @Test
+    void sessionThatAlreadyMatchesIsNotWaitedForWhileAnotherTransactionLocksIt() throws Exception {
+        connect(leader);
+        connect(member);
+        var seats = seats(session);
+
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            transactions.executeWithoutResult(status -> {
+                db.queryForList("select id from users where id in (?,?) for update", leader, member);
+                db.queryForList("select id from studies where id=? for update", study);
+                db.queryForList("select user_id from study_members where study_id=? for update", study);
+                db.queryForList("select id from study_sessions where id=? for update", session);
+                db.queryForList("select seat_no from session_entry_seats where session_id=? for update", session);
+                assertThat(worker.submit(reconciler::reconcile)).succeedsWithin(Duration.ofSeconds(10));
+            });
+        }
+
+        verify(rooms, atLeastOnce()).listParticipants(session);
+        assertThat(seats(session)).isEqualTo(seats);
+    }
+
+    /** LiveKit이 멈춰도 다른 요청이 쓸 DB 연결이 줄어들지 않는다. */
+    @Test
+    void liveKitIsCalledWithoutHoldingADatabaseConnectionOrTransaction() throws Exception {
+        connectWithoutEvent(leader);
+        connectWithoutSeat(member);
+        long ended = startOtherSession();
+        connect(member, ended);
+        sessions.end(leader, studyOf(ended), ended);
+        holdingDatabase.clear();
+
+        reconciler.reconcile();
+
+        assertThat(holdingDatabase).isEqualTo(Map.of(
+                "listSessionIds", false, "listParticipants", false, "disconnect", false, "deleteRoom", false));
+    }
+
+    @Test
+    void withoutLiveKitSettingsNeitherLiveKitNorTheDatabaseIsUsed() throws Exception {
+        leaveLiveKit(connect(member));
+        var seats = seats(session);
+        when(rooms.isConfigured()).thenReturn(false);
+
+        // 같은 연결로 실행해, 이 연결이 보낸 조회 수로 확인한다.
+        var selects = transactions.execute(status -> {
+            long before = sentSelects();
+            reconciler.reconcile();
+            return sentSelects() - before;
+        });
+
+        assertThat(selects).isZero();
+        assertThat(seats(session)).isEqualTo(seats);
+        verify(rooms, never()).listSessionIds();
+        verify(rooms, never()).listParticipants(anyLong());
+    }
+
+    @Test
+    void changesAreLoggedWithTheSessionAndTheMemberButWithoutReservationsAndSecrets() throws Exception {
+        var held = connect(leader);
+        leaveLiveKit(held);
+        var confirmed = connectWithoutEvent(member);
+        var removed = connectWithoutSeat(fixture.addMember(study));
+        long ended = startOtherSession();
+        connect(member, ended);
+        sessions.end(leader, studyOf(ended), ended);
+
+        var logs = logsWhileReconciling(Level.INFO);
+
+        assertThat(logs).anyMatch(mentions(session, held.connection().userId()))
+                .anyMatch(mentions(session, confirmed.connection().userId()))
+                .anyMatch(mentions(session, removed.connection().userId()))
+                .anyMatch(mentions(ended));
+        assertThat(String.join("\n", logs)).doesNotContain(LiveWebhookApiIntegrationTest.SECRET,
+                held.connection().reservationId().toString(), confirmed.connection().reservationId().toString(),
+                removed.connection().reservationId().toString());
+    }
+
+    @Test
+    void reconcilingIsScheduledWithAThirtySecondDelay(@Autowired List<ScheduledTaskHolder> holders) {
+        assertThat(holders).flatExtracting(ScheduledTaskHolder::getScheduledTasks)
+                .filteredOn(task -> task.toString().endsWith("LiveReconcileService.reconcile"))
+                .singleElement().satisfies(task -> assertThat(task.getTask()).isInstanceOfSatisfying(FixedDelayTask.class,
+                        delay -> assertThat(delay.getIntervalDuration()).isEqualTo(Duration.ofSeconds(30))));
+    }
+
+    private static Participant connection(long userId, UUID reservationId) {
+        return new Participant(new Connection(userId, reservationId), "PA_" + UUID.randomUUID(), CLOCK.incrementAndGet(), true);
+    }
+
+    /** 같은 예약으로 다시 접속하면 sid가 달라지고 접속 시각이 커진다. */
+    private static Participant reconnected(Participant participant) {
+        return connection(participant.connection().userId(), participant.connection().reservationId());
+    }
+
+    /** 목록에는 나오지만 아직 ACTIVE가 아니다. */
+    private static Participant joining(Participant participant) {
+        return new Participant(participant.connection(), participant.sid(), participant.joinedAtMs(), false);
+    }
+
+    private long startOtherSession() {
+        long other = fixture.createStudy();
+        fixture.addToStudy(other, member);
+        return fixture.startSession(other);
+    }
+
+    private long studyOf(long sessionId) {
+        return db.queryForObject("select study_id from study_sessions where id=?", Long.class, sessionId);
+    }
+
+    /** 자리를 예약하고, 그 예약으로 맺을 접속을 돌려준다. */
+    private Participant reserve(long userId, long sessionId) {
+        return connection(userId, fixture.reserve(userId, studyOf(sessionId), sessionId));
+    }
+
+    private Participant reserve(long userId) {
+        return reserve(userId, session);
+    }
+
+    private Participant switchDevice(Participant current) {
+        long userId = current.connection().userId();
+        var decision = liveEntry.join(userId, study, session, false, UUID.randomUUID(), current.connection().reservationId());
+        return connection(userId, ((SessionSeatDecision.Reserved) decision).reservationId());
+    }
+
+    private Participant connect(long userId, long sessionId) throws Exception {
+        var participant = connectWithoutEvent(userId, sessionId);
+        send("participant_joined", participant, sessionId, null);
+        assertConfirmed(participant, sessionId);
+        return participant;
+    }
+
+    private Participant connect(long userId) throws Exception {
+        return connect(userId, session);
+    }
+
+    private Participant connectWithoutEvent(long userId, long sessionId) {
+        var participant = reserve(userId, sessionId);
+        enterLiveKit(participant, sessionId);
+        return participant;
+    }
+
+    private Participant connectWithoutEvent(long userId) {
+        return connectWithoutEvent(userId, session);
+    }
+
+    /** 지금은 없는 예약의 토큰으로 접속했다. */
+    private Participant connectWithoutSeat(long userId) {
+        var participant = connection(userId, UUID.randomUUID());
+        enterLiveKit(participant);
+        return participant;
+    }
+
+    private void fillOtherSeats() throws Exception {
+        for (int i = 0; i < 5; i++) {
+            connect(fixture.addMember(study));
+        }
+    }
+
+    private void enterLiveKit(Participant participant, long sessionId) {
+        liveKit.computeIfAbsent(sessionId, id -> new CopyOnWriteArrayList<>()).add(participant);
+    }
+
+    private void enterLiveKit(Participant participant) {
+        enterLiveKit(participant, session);
+    }
+
+    private void leaveLiveKit(Participant participant) {
+        liveKit.getOrDefault(session, new CopyOnWriteArrayList<>()).remove(participant);
+    }
+
+    private List<Participant> participants(long sessionId) {
+        return List.copyOf(liveKit.getOrDefault(sessionId, List.of()));
+    }
+
+    private void joined(Participant participant) throws Exception {
+        send("participant_joined", participant, session, null);
+    }
+
+    private void left(Participant participant, String reason) throws Exception {
+        send("participant_left", participant, session, reason);
+    }
+
+    private void send(String event, Participant participant, long sessionId, String reason) throws Exception {
+        var connection = participant.connection();
+        var body = LiveWebhook.participantEvent(event, "session-" + sessionId,
+                "member-" + connection.userId() + "-" + connection.reservationId(),
+                participant.sid(), participant.joinedAtMs(), reason);
+        events.handle(LiveWebhook.sign(body, LiveWebhookApiIntegrationTest.KEY, LiveWebhookApiIntegrationTest.SECRET,
+                Instant.now().plusSeconds(300)), body);
+    }
+
+    private void requested(String request) throws SQLException {
+        var pool = db.getDataSource().unwrap(HikariDataSource.class).getHikariPoolMXBean();
+        boolean holding = TransactionSynchronizationManager.isActualTransactionActive() || pool.getActiveConnections() > 0;
+        holdingDatabase.merge(request, holding, Boolean::logicalOr);
+    }
+
+    /** 이 회차의 자리에 남은 시간을 2분 넘게 줄인다. 확정된 자리에는 만료 시각이 없어 그대로다. */
+    private void passTwoMinutes() {
+        db.update("update session_entry_seats set expires_at=expires_at - interval 121 second where session_id=?", session);
+    }
+
+    private LocalDateTime utcNow() {
+        return db.queryForObject("select utc_timestamp(6)", LocalDateTime.class);
+    }
+
+    private long sentSelects() {
+        return db.queryForObject("show session status like 'Com_select'", (row, index) -> row.getLong("Value"));
+    }
+
+    private List<Map<String, Object>> seats(long sessionId) {
+        return db.queryForList("select * from session_entry_seats where session_id=? order by seat_no", sessionId);
+    }
+
+    /** 이 접속의 예약이 차지한 자리. */
+    private Map<String, Object> seatOf(Participant participant, long sessionId) {
+        return db.queryForMap("select * from session_entry_seats where session_id=? and user_id=? and reservation_id=?",
+                sessionId, participant.connection().userId(), participant.connection().reservationId().toString());
+    }
+
+    private Map<String, Object> seatOf(Participant participant) {
+        return seatOf(participant, session);
+    }
+
+    private void assertConfirmed(Participant participant, long sessionId) {
+        assertThat(seatOf(participant, sessionId)).containsEntry("expires_at", null)
+                .containsEntry("connection_joined_at_ms", participant.joinedAtMs());
+    }
+
+    private void assertConfirmed(Participant participant) {
+        assertConfirmed(participant, session);
+    }
+
+    private void assertHeld(Participant participant, long sessionId) {
+        assertThat(seatOf(participant, sessionId).get("expires_at")).isNotNull();
+    }
+
+    private void assertRoomFull(long userId) {
+        assertThatThrownBy(() -> reserve(userId)).hasMessage(SessionErrorCode.ROOM_FULL.getDefaultMessage());
+    }
+
+    /** 이 수준으로 남긴 로그. 원인까지 포함한다. */
+    private List<String> logsWhileReconciling(Level level) {
+        var logger = (Logger) LoggerFactory.getLogger("com.covia.api.studysession");
+        var original = logger.getLevel();
+        var logs = new ListAppender<ILoggingEvent>();
+        logs.start();
+        logger.setLevel(Level.INFO);
+        logger.addAppender(logs);
+        try {
+            reconciler.reconcile();
+        } finally {
+            logger.detachAppender(logs);
+            logger.setLevel(original);
+        }
+        return logs.list.stream().filter(event -> event.getLevel() == level)
+                .map(event -> event.getFormattedMessage() + "\n" + ThrowableProxyUtil.asString(event.getThrowableProxy()))
+                .toList();
+    }
+
+    /** 원인을 뺀 첫 줄에서 찾는다. ID가 다른 숫자의 일부로 나온 것은 세지 않는다. */
+    private static Predicate<String> mentions(long... ids) {
+        return log -> {
+            var message = log.lines().findFirst().orElseThrow();
+            for (long id : ids) {
+                if (!Pattern.compile("(?<!\\d)" + id + "(?!\\d)").matcher(message).find()) {
+                    return false;
+                }
+            }
+            return true;
+        };
+    }
+}
