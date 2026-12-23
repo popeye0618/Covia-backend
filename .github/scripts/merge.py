@@ -110,7 +110,7 @@ def main(repo, sha):
         notice(api, pull, title + "변경 파일을 모두 확인하지 못했습니다.")
         return "사람 확인"
     if AI_HUMAN in (ai["description"] or ""):
-        notice(api, pull, title + "수동 머지 사유는 AI 검증 댓글의 ‘주요 변경’ 또는 ‘수동 머지 대상 파일’에 있습니다.")
+        notice(api, pull, title + "수동 머지 사유는 AI 검증 댓글에 있습니다.")
         return "사람 확인"
     reasons = needs_human(files)
     if reasons:
