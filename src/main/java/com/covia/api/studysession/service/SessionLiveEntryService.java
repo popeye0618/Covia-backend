@@ -96,6 +96,10 @@ public class SessionLiveEntryService {
         return seats.holdIfUnchanged(seat);
     }
 
+    boolean isHeldForConnection(long userId, long sessionId, UUID reservationId, long joinedAtMs) {
+        return seats.isHeldForConnection(sessionId, userId, reservationId, joinedAtMs);
+    }
+
     @Transactional
     public boolean releaseReservation(long userId, long sessionId, UUID reservationId, long joinedAtMs) {
         return seats.release(sessionId, userId, reservationId, joinedAtMs);
