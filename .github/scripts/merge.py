@@ -4,7 +4,6 @@ import os
 import re
 import subprocess
 import sys
-from html import escape
 
 MARKER = "<!-- covia-merge -->"
 # 여기에 맞는 파일만 자동 머지한다. 새로운 위치의 파일은 기본으로 사람이 확인한다.
@@ -38,7 +37,7 @@ def needs_human(files):
 def file_list(files):
     lines = []
     for name in files[:50]:
-        label = escape(" ".join(name.splitlines()), quote=False).replace("@", "@\u200b")
+        label = " ".join(name.splitlines())
         ticks = "`" + max(re.findall(r"`+", label), key=len, default="")
         if "`" in label:
             label = f" {label} "
