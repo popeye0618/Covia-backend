@@ -10,11 +10,14 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 
 CONTEXT = "ai-review"
@@ -141,25 +144,50 @@ def snapshot(commit, pr, previous, folder):
     (review / "previous.md").write_text(previous or "이전 검증 없음\n", encoding="utf-8")
 
 
-def ask_codex(reviewer, folder, output):
+def ask_codex(reviewer, folder, output, cancelled=None):
     prompt = ("이 Pull Request를 검증하세요. 먼저 아래 두 파일을 읽고 그대로 따르세요.\n"
               f"1. .github/review/common.md\n2. .github/review/{reviewer}.md\n")
     result, log = output / f"{reviewer}.json", output / f"{reviewer}.log"
-    started = time.monotonic()
+    started = time.time()
     env = {k: v for k, v in os.environ.items() if k in CODEX_ENV}
+    command = ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--ignore-user-config",
+               "--ignore-rules", "--skip-git-repo-check", "-c", 'model_reasoning_effort="high"',
+               "-C", str(folder), "--output-schema", str(output / "schema.json"), "-o", str(result), "-"]
     try:
         with log.open("w") as stream:
-            subprocess.run(["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--ignore-user-config",
-                            "--ignore-rules", "--skip-git-repo-check", "-c", 'model_reasoning_effort="high"',
-                            "-C", str(folder), "--output-schema", str(output / "schema.json"),
-                            "-o", str(result), "-"],
-                           input=prompt, text=True, stdout=stream, stderr=subprocess.STDOUT,
-                           timeout=TIMEOUT, check=True, env=env)
+            agent = subprocess.Popen(command, stdin=subprocess.PIPE, text=True, stdout=stream,
+                                     stderr=subprocess.STDOUT, env=env)
+            try:
+                with agent.stdin:
+                    agent.stdin.write(prompt)
+                # macOS에서는 잠자는 동안 wait의 제한 시간이 흐르지 않는다.
+                while True:
+                    remaining = started + TIMEOUT - time.time()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, TIMEOUT)
+                    if agent.returncode is not None:
+                        break
+                    if cancelled and cancelled.is_set():
+                        return None
+                    with suppress(subprocess.TimeoutExpired):
+                        agent.wait(timeout=min(0.25, remaining))
+            finally:
+                if agent.returncode is None:
+                    agent.kill()
+                    agent.wait()
+            if agent.returncode:
+                raise subprocess.CalledProcessError(agent.returncode, command)
         data = parse(result.read_text(encoding="utf-8"))
     except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as error:
-        print(f"  ✗ {NAMES[reviewer]}: {type(error).__name__}\n{log.read_text(errors='replace')[-800:]}", flush=True)
+        message = f"  ✗ {NAMES[reviewer]}: {type(error).__name__}"
+        with suppress(OSError):
+            with log.open("rb") as source, tempfile.NamedTemporaryFile(
+                    prefix=f"covia-{reviewer}-", suffix=".log", delete=False) as saved:
+                shutil.copyfileobj(source, saved)
+            message += f" · {saved.name}"
+        print(message, flush=True)
         return None
-    print(f"  ✓ {NAMES[reviewer]}: 지적 {len(data['findings'])}개, {time.monotonic() - started:.0f}초", flush=True)
+    print(f"  ✓ {NAMES[reviewer]}: 지적 {len(data['findings'])}개, {time.time() - started:.0f}초", flush=True)
     return data
 
 
@@ -170,7 +198,16 @@ def main(number=None):
     name = re.sub(r"\W+", "-", f"{repo_url}-{int(number)}")
     with open(Path(tempfile.gettempdir(), f"covia-review-{name}.lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return review(str(int(number)), repo_url)
+        awake = None
+        if sys.platform == "darwin":
+            with suppress(OSError):
+                awake = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+        try:
+            return review(str(int(number)), repo_url)
+        finally:
+            if awake:
+                awake.kill()
+                awake.wait()
 
 
 def review(number, repo_url):
@@ -216,8 +253,13 @@ def inspect(pr, commit, previous):
         snapshot(commit, pr, previous, folder)
         (output / "schema.json").write_text(json.dumps(SCHEMA), encoding="utf-8")
         print(f"{pr['url']} {pr['headRefOid'][:7]}: 검증 시작", flush=True)
+        cancelled = threading.Event()
         with ThreadPoolExecutor(len(NAMES)) as pool:
-            return dict(zip(NAMES, pool.map(lambda r: ask_codex(r, folder, output), NAMES)))
+            try:
+                return dict(zip(NAMES, pool.map(lambda r: ask_codex(r, folder, output, cancelled), NAMES)))
+            finally:
+                # Ctrl+C는 주 스레드에만 전달된다. 작업 스레드가 끝나기를 기다리기 전에 알린다.
+                cancelled.set()
 
 
 if __name__ == "__main__":
