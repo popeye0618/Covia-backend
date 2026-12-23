@@ -78,40 +78,43 @@ def check_pr(pr):
 
 class DescriptionParser(HTMLParser):
     HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6", "summary")
-    NESTED_BLOCKS = ("details", "blockquote", "ul", "ol")
+    VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+            "source", "track", "wbr"}
 
     def __init__(self):
         super().__init__()
         self.filled = set()
         self.current = None
         self.title = None
-        self.block_depth = 0
-        self.heading_depth = 0
+        self.stack = []  # div를 제외한 열린 요소와 본문 집계에서 제외할지 여부
 
     def handle_starttag(self, tag, attrs):
-        if tag in self.NESTED_BLOCKS:
-            self.block_depth += 1
-        elif tag in self.HEADINGS:
-            self.heading_depth += 1
-            if not self.block_depth and tag in ("h1", "h2"):
-                self.current = None
-                self.title = [] if tag == "h2" else None
-        elif tag == "img" and not self.heading_depth and self.current in SECTIONS:
-            self.filled.add(self.current)
+        if tag == "img":
+            self.mark_filled()
+        if tag == "div" or tag in self.VOID:
+            return
+        if not self.stack and tag in ("h1", "h2"):
+            self.current = None
+            self.title = [] if tag == "h2" else None
+        footnotes = tag == "section" and "data-footnotes" in dict(attrs)
+        self.stack.append((tag, tag in self.HEADINGS or footnotes))
 
     def handle_endtag(self, tag):
-        if tag in self.NESTED_BLOCKS:
-            self.block_depth -= 1
-        elif tag in self.HEADINGS:
-            self.heading_depth -= 1
-            if tag == "h2" and self.title is not None:
-                self.current = "".join(self.title).strip()
-                self.title = None
+        if not self.stack or self.stack[-1][0] != tag:
+            return
+        self.stack.pop()
+        if tag == "h2" and not self.stack:
+            self.current = "".join(self.title).strip()
+            self.title = None
 
     def handle_data(self, data):
         if self.title is not None:
             self.title.append(data)
-        elif not self.heading_depth and self.current in SECTIONS and any(c.isalnum() for c in data):
+        elif any(c.isalnum() for c in data):
+            self.mark_filled()
+
+    def mark_filled(self):
+        if self.current in SECTIONS and not any(excluded for _, excluded in self.stack):
             self.filled.add(self.current)
 
 
