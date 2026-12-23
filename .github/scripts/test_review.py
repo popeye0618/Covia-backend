@@ -904,7 +904,7 @@ class RecordingTest(unittest.TestCase):
         with self.assertRaises(review.Stop) as stopped:
             self.execute(reviews(), bodies=[body, body])
         self.inspect.assert_not_called()
-        self.assertNotIn(self.events[-1:], (["pending"], ["success"]))
+        self.assertEqual(["pending", "error"], self.events)
         self.assertEqual(set(missing), {name for name in SECTIONS if name in str(stopped.exception)})
 
     def test_incomplete_description_is_refused_before_the_review(self):
@@ -916,6 +916,9 @@ class RecordingTest(unittest.TestCase):
                                 "개발 AI가 정한 것", "확인한 것")
         self.assert_refused(describe().replace("## 변경 사항", "### 변경 사항"), "변경 사항")
         self.assert_refused(describe({"되돌리는 방법": "```\n## 확인한 것\n통과\n```", "확인한 것": None}), "확인한 것")
+        for empty in ("```\n```", "~~~text\n\n  \n~~~", "<details>\n<summary></summary>\n\n</details>", "---", "-"):
+            with self.subTest(empty):
+                self.assert_refused(describe({"확인한 것": empty}), "확인한 것")
         for body in HIDDEN:
             with self.subTest(body):
                 self.assert_refused(body, *SECTIONS)
@@ -930,7 +933,10 @@ class RecordingTest(unittest.TestCase):
         # 접힌 영역과 코드 블록도 항목 안에 있으면 내용이다.
         inside = [describe({"확인한 것": text}) for text in (
             "<details>\n<summary>로그</summary>\n\n통과\n\n</details>", "```\n## 통과\n```", "~~~\n통과\n~~~")]
-        for body in (filled, filled.replace("\n", "\r\n"), reordered, *after, *inside):
+        # 태그나 주석을 인라인 코드로 설명한 문장은 뒤의 항목을 숨기지 않는다.
+        quoted = [describe({"변경 사항": text}) for text in (
+            "`<details>`를 없앤다.", "`<!--`로 시작한다.", "``a ` <details>``와 `</details>`", "`<details>`", "``` <details> ```")]
+        for body in (filled, filled.replace("\n", "\r\n"), reordered, *after, *inside, *quoted):
             with self.subTest(body):
                 self.assertEqual(0, self.execute(reviews(), bodies=[body, body]))
 
