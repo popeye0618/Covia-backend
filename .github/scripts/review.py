@@ -78,29 +78,30 @@ def check_pr(pr):
 
 class DescriptionParser(HTMLParser):
     HEADINGS = ("h1", "h2", "h3", "h4", "h5", "h6", "summary")
+    NESTED_BLOCKS = ("details", "blockquote", "ul", "ol")
 
     def __init__(self):
         super().__init__()
         self.filled = set()
         self.current = None
         self.title = None
-        self.details_depth = 0
+        self.block_depth = 0
         self.heading_depth = 0
 
     def handle_starttag(self, tag, attrs):
-        if tag == "details":
-            self.details_depth += 1
+        if tag in self.NESTED_BLOCKS:
+            self.block_depth += 1
         elif tag in self.HEADINGS:
             self.heading_depth += 1
-            if not self.details_depth and tag in ("h1", "h2"):
+            if not self.block_depth and tag in ("h1", "h2"):
                 self.current = None
                 self.title = [] if tag == "h2" else None
         elif tag == "img" and not self.heading_depth and self.current in SECTIONS:
             self.filled.add(self.current)
 
     def handle_endtag(self, tag):
-        if tag == "details":
-            self.details_depth -= 1
+        if tag in self.NESTED_BLOCKS:
+            self.block_depth -= 1
         elif tag in self.HEADINGS:
             self.heading_depth -= 1
             if tag == "h2" and self.title is not None:
