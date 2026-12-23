@@ -3,16 +3,12 @@ package com.covia.api.studysession;
 import com.covia.api.auth.security.LoginUserDetails;
 import com.covia.api.global.error.CommonErrorCode;
 import com.covia.api.global.error.ErrorCode;
-import com.covia.api.study.dto.StudyCreateIn;
 import com.covia.api.study.error.StudyErrorCode;
-import com.covia.api.study.service.StudyService;
-import com.covia.api.studysession.dto.SessionCreateIn;
 import com.covia.api.studysession.dto.SessionPlanUpdateIn;
 import com.covia.api.studysession.enums.RecordingMode;
 import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.service.SessionLiveEntryService;
 import com.covia.api.studysession.service.SessionService;
-import com.covia.api.user.api.UserRegistration;
 import com.covia.api.user.api.login.dto.LoginAccount;
 import org.assertj.core.api.InstanceOfAssertFactories;
 import org.junit.jupiter.api.AfterEach;
@@ -39,7 +35,6 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -67,38 +62,33 @@ class LiveJoinApiIntegrationTest {
     static final String SECRET = "test-only-api-secret-that-is-not-used-anywhere-else";
 
     @Autowired JdbcTemplate db;
-    @Autowired StudyService studies;
     @Autowired SessionService sessions;
     @Autowired SessionLiveEntryService liveEntry;
-    @Autowired UserRegistration registration;
     @Autowired WebApplicationContext web;
     @Autowired JsonMapper json;
     private MockMvc mvc;
+    private LiveFixture fixture;
     private long leader;
     private long member;
     private long study;
-    private final List<Long> accounts = new ArrayList<>();
 
     @BeforeEach
-    void fixture() {
+    void prepare() {
         mvc = MockMvcBuilders.webAppContextSetup(web).apply(springSecurity()).build();
-        leader = register();
-        study = createStudy();
-        member = addMember();
+        fixture = new LiveFixture(web);
+        leader = fixture.leader;
+        study = fixture.createStudy();
+        member = fixture.addMember(study);
     }
 
     @AfterEach
     void clean() {
-        db.update("delete from studies where created_by_user_id=?", leader);
-        for (long id : accounts) {
-            db.update("delete from auth_identities where user_id=?", id);
-            db.update("delete from users where id=?", id);
-        }
+        fixture.clean();
     }
 
     @Test
     void readyResponseCarriesAVerifiableTokenForTheReservedSeat() throws Exception {
-        long session = startSession(study);
+        long session = fixture.startSession(study);
 
         var response = request(member, session, deviceOnly(UUID.randomUUID())).andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("COM_SUC-001"))
@@ -124,7 +114,7 @@ class LiveJoinApiIntegrationTest {
 
     @Test
     void switchingDevicesRequiresConfirmingTheCurrentReservation() throws Exception {
-        long session = startSession(study);
+        long session = fixture.startSession(study);
         var original = data(request(member, session, deviceOnly(UUID.randomUUID())).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.status").value("READY")));
         var newDevice = UUID.randomUUID();
@@ -146,26 +136,26 @@ class LiveJoinApiIntegrationTest {
 
     @Test
     void missingDeviceIdIsRejected() throws Exception {
-        long session = startSession(study);
+        long session = fixture.startSession(study);
         rejects(request(member, session, "{\"recordingConsent\":true}"), CommonErrorCode.INVALID_INPUT);
     }
 
     @Test
     void nonMemberCannotFindTheStudy() throws Exception {
-        long session = startSession(study);
-        rejects(request(register(), session, deviceOnly(UUID.randomUUID())), StudyErrorCode.STUDY_NOT_FOUND);
+        long session = fixture.startSession(study);
+        rejects(request(fixture.register(), session, deviceOnly(UUID.randomUUID())), StudyErrorCode.STUDY_NOT_FOUND);
     }
 
     @Test
     void sessionOfAnotherStudyIsNotFoundAndGetsNoSeat() throws Exception {
-        long otherSession = startSession(createStudy());
+        long otherSession = fixture.startSession(fixture.createStudy());
         rejects(request(member, otherSession, deviceOnly(UUID.randomUUID())), SessionErrorCode.MISSING);
         assertThat(occupiedSeats(otherSession)).isZero();
     }
 
     @Test
     void onlySessionsInProgressCanBeJoined() throws Exception {
-        long session = createSession(study);
+        long session = fixture.createSession(study);
         rejects(request(member, session, deviceOnly(UUID.randomUUID())), SessionErrorCode.PHASE);
         sessions.start(leader, study, session);
         sessions.end(leader, study, session);
@@ -189,27 +179,26 @@ class LiveJoinApiIntegrationTest {
 
     @Test
     void bannedMemberIsRejected() throws Exception {
-        long session = startSession(study);
+        long session = fixture.startSession(study);
         db.update("insert into session_entry_bans(session_id, user_id) values (?,?)", session, member);
         rejects(request(member, session, deviceOnly(UUID.randomUUID())), SessionErrorCode.ENTRY_BANNED);
     }
 
     @Test
     void fullRoomIsRejected() throws Exception {
-        long session = startSession(study);
-        reserve(leader, session);
+        long session = fixture.startSession(study);
+        fixture.reserve(leader, study, session);
         for (int i = 0; i < 5; i++) {
-            reserve(addMember(), session);
+            fixture.reserve(fixture.addMember(study), study, session);
         }
         rejects(request(member, session, deviceOnly(UUID.randomUUID())), SessionErrorCode.ROOM_FULL);
     }
 
     @Test
     void confirmingAnExpiredReservationIsRejected() throws Exception {
-        long session = startSession(study);
-        reserve(member, session);
-        db.update("update session_entry_seats set expires_at=utc_timestamp(6) - interval 1 minute where session_id=? and user_id=?",
-                session, member);
+        long session = fixture.startSession(study);
+        fixture.reserve(member, study, session);
+        fixture.expireAfterSeconds(session, member, -60);
         rejects(request(member, session, """
                 {"deviceId":"%s","confirmedReservationId":"%s"}
                 """.formatted(UUID.randomUUID(), reservationOf(session, member))), SessionErrorCode.RESERVATION_EXPIRED);
@@ -217,19 +206,19 @@ class LiveJoinApiIntegrationTest {
 
     @Test
     void anonymousRequestIsUnauthorized() throws Exception {
-        long session = startSession(study);
+        long session = fixture.startSession(study);
         send(session, deviceOnly(UUID.randomUUID()), csrf()).andExpect(status().isUnauthorized());
     }
 
     @Test
     void requestWithoutCsrfTokenIsForbidden() throws Exception {
-        long session = startSession(study);
+        long session = fixture.startSession(study);
         send(session, deviceOnly(UUID.randomUUID()), login(member)).andExpect(status().isForbidden());
     }
 
     @Test
     void guestAccountIsForbidden() throws Exception {
-        long session = startSession(study);
+        long session = fixture.startSession(study);
         send(session, deviceOnly(UUID.randomUUID()), user("guest").roles("GUEST"), csrf())
                 .andExpect(status().isForbidden());
     }
@@ -239,7 +228,7 @@ class LiveJoinApiIntegrationTest {
     class WithoutApiSecret {
         @Test
         void entryIsUnavailableAndLeavesNoReservationOrDisconnectTask() throws Exception {
-            long session = startSession(study);
+            long session = fixture.startSession(study);
             rejects(request(member, session, deviceOnly(UUID.randomUUID())), SessionErrorCode.LIVE_UNAVAILABLE)
                     .andExpect(status().isServiceUnavailable())
                     .andExpect(jsonPath("$.code").value("SES_ERR-018"))
@@ -251,7 +240,7 @@ class LiveJoinApiIntegrationTest {
 
         @Test
         void retryFromTheSameDeviceKeepsTheExistingReservation() throws Exception {
-            long session = startSession(study);
+            long session = fixture.startSession(study);
             var device = UUID.randomUUID();
             liveEntry.join(member, study, session, false, device, null);
             var original = seatOf(session, member);
@@ -262,8 +251,8 @@ class LiveJoinApiIntegrationTest {
 
         @Test
         void confirmedSwitchKeepsTheOriginalReservationAndDevice() throws Exception {
-            long session = startSession(study);
-            reserve(member, session);
+            long session = fixture.startSession(study);
+            fixture.reserve(member, study, session);
             var original = seatOf(session, member);
 
             rejects(request(member, session, """
@@ -274,8 +263,8 @@ class LiveJoinApiIntegrationTest {
 
         @Test
         void leavingFreesTheSeatWithoutSettings() throws Exception {
-            long session = startSession(study);
-            reserve(member, session);
+            long session = fixture.startSession(study);
+            fixture.reserve(member, study, session);
 
             mvc.perform(post("/api/studies/{study}/sessions/{session}/live/leave", study, session)
                             .contentType(MediaType.APPLICATION_JSON)
@@ -288,48 +277,17 @@ class LiveJoinApiIntegrationTest {
 
         @Test
         void nonMemberIsRejectedBeforeSettingsAreChecked() throws Exception {
-            long session = startSession(study);
-            rejects(request(register(), session, deviceOnly(UUID.randomUUID())), StudyErrorCode.STUDY_NOT_FOUND);
+            long session = fixture.startSession(study);
+            rejects(request(fixture.register(), session, deviceOnly(UUID.randomUUID())), StudyErrorCode.STUDY_NOT_FOUND);
         }
     }
 
-    private long register() {
-        long id = registration.registerEmail(UUID.randomUUID() + "@example.test", "{noop}fixture", "참가자");
-        accounts.add(id);
-        return id;
-    }
-
-    private long addMember() {
-        long id = register();
-        db.update("insert into study_members(study_id,user_id) values (?,?)", study, id);
-        return id;
-    }
-
-    private long createStudy() {
-        return studies.create(leader, new StudyCreateIn("스터디", "학습", null, Map.of())).id();
-    }
-
-    private long createSession(long studyId) {
-        return sessions.create(leader, studyId, UUID.randomUUID(),
-                new SessionCreateIn("회차", "목표", null, null, null, null)).id();
-    }
-
-    private long startSession(long studyId) {
-        long session = createSession(studyId);
-        sessions.start(leader, studyId, session);
-        return session;
-    }
-
     private long startRecordedSession() {
-        long session = createSession(study);
+        long session = fixture.createSession(study);
         sessions.edit(leader, study, session, new SessionPlanUpdateIn(0L, "회차", "목표", null, null,
                 RecordingMode.AUDIO, List.of()));
         sessions.start(leader, study, session);
         return session;
-    }
-
-    private void reserve(long userId, long session) {
-        liveEntry.join(userId, study, session, false, UUID.randomUUID(), null);
     }
 
     private String reservationOf(long session, long userId) {

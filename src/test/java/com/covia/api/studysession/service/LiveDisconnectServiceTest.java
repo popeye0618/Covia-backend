@@ -126,7 +126,7 @@ class LiveDisconnectServiceTest {
     /** 재시도 시각 변경까지 실패하면 작업은 그대로 남아 다음 실행에서 처리된다. */
     @ParameterizedTest
     @EnumSource
-    void failedTaskIsPostponedAndTheOthersAreStillProcessed(Failure failure) {
+    void failureToPostponeAFailedTaskDoesNotStopTheOthers(Failure failure) {
         var failed = failure == Failure.ROOM_DELETION ? ROOM_TASK : MEMBER_TASK;
         due(failed, OTHER_MEMBER_TASK, OTHER_ROOM_TASK);
         seated(null);
