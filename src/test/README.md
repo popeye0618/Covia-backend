@@ -22,7 +22,7 @@ API 테스트는 실제 컨트롤러, 입력 검증, 예외 처리기, `Security
 mock으로 대체하므로 MySQL, Redis, SMTP 환경 변수 없이 실행할 수 있다.
 기존 `BackendApplicationTests`는 이 명령의 실행 범위에 포함되지 않는다.
 
-전체 테스트는 전용 MySQL 데이터베이스와 Redis를 사용한다. 앱 부팅 시 Flyway가 V18까지 적용되어 스터디 권한, 회차, 준비 기록, 첨부 객체, 회차별 강퇴 기록과 입장 자리를 저장한다. `backend` 디렉터리에서 설정을 내보내고 `DB_URL`을 테스트 전용 데이터베이스로 지정한다.
+전체 테스트는 전용 MySQL 데이터베이스와 Redis를 사용한다. 앱 부팅 시 Flyway가 V19까지 적용되어 스터디 권한, 회차, 준비 기록, 첨부 객체, 회차별 강퇴 기록, 입장 자리와 화상 연결 끊기 작업을 저장한다. `backend` 디렉터리에서 설정을 내보내고 `DB_URL`을 테스트 전용 데이터베이스로 지정한다.
 Spring Boot와 Gradle은 `.env.local`을 자동으로 읽지 않는다.
 
 ```sh
@@ -145,6 +145,8 @@ V15 적용 후 모든 API 인스턴스가 진행 중 회차의 스터디 종료�
 화상 입장은 `POST /api/studies/{studyId}/sessions/{sessionId}/live/join`이다. 정상 응답은 `READY`(LiveKit 주소와 토큰) 또는 `SWITCH_REQUIRED`(현재 예약 ID)다. 기기를 바꾸려면 받은 예약 ID를 `confirmedReservationId`로 다시 보낸다. [서비스 테스트](java/com/covia/api/studysession/service/LiveJoinServiceTest.java)는 토큰의 서명·권한·만료를, [API 테스트](java/com/covia/api/studysession/LiveJoinApiIntegrationTest.java)는 응답과 거절, 예약 롤백을 LiveKit 서버 없이 검증한다. 실제 화상 연결은 이 테스트의 범위가 아니다. 직접 확인할 때는 `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`을 LiveKit 서버에 등록한 값으로 설정한다.
 
 LiveKit의 참가 알림은 `POST /api/livekit/webhook`으로 받는다. 로그인과 CSRF 대신 LiveKit의 서명을 확인한다. 접속하면 자격을 다시 확인해 자리를 확정하고, 자격이 없거나 예약이 바뀌었으면 내보낸다. 종료 사유가 `PARTICIPANT_REMOVED`, `ROOM_DELETED`, `ROOM_CLOSED`면 자리를 바로 비운다. 중복 접속과 직접 나가기를 포함한 그 밖의 종료는 자리를 2분 동안 맡아 둔다. 웹 클라이언트가 재연결할 때도 직접 나갈 때와 같은 사유를 보내기 때문이다. 늦게 처리된 옛 연결의 알림은 참가자의 `joinedAtMs`로 구분해 무시한다. LiveKit 1.14.1에서 확인했으며, 이 값을 보내지 않는 버전은 쓸 수 없다. [알림 처리 테스트](java/com/covia/api/studysession/service/LiveEventServiceTest.java), [LiveKit 요청 테스트](java/com/covia/api/studysession/service/LiveRoomClientTest.java), [웹훅 API 테스트](java/com/covia/api/studysession/LiveWebhookApiIntegrationTest.java)는 LiveKit 서버 없이 실행된다. 실제 서버로 확인할 때는 LiveKit 설정의 `webhook.urls`에 이 주소를, `webhook.api_key`에 `LIVEKIT_API_KEY`와 같은 값을 넣는다.
+
+스터디 나가기, 회원 탈퇴, 기기 전환 확인, 화상 나가기(`POST /api/studies/{studyId}/sessions/{sessionId}/live/leave`, 본문은 `reservationId`), 회차 종료는 DB에서 자리를 바꾸면서 `live_disconnect_tasks`에 끊기 작업을 남긴다. 1초 간격의 예약 실행이 이 작업을 LiveKit에 요청하고, 실패하면 10초 뒤 다시 시도한다. 작업이 밀린 사이 다시 입장한 회원은 연결의 예약 ID가 현재 자리와 같으므로 끊지 않는다. LiveKit 설정이 비어 있으면 작업을 처리하지 않고 남겨 둔다. [작업 처리 테스트](java/com/covia/api/studysession/service/LiveDisconnectServiceTest.java)와 [통합 테스트](java/com/covia/api/studysession/LiveDisconnectIntegrationTest.java)는 LiveKit 서버 없이 실행된다. 통합 테스트는 예약 실행을 멈추고 작업을 직접 처리한다.
 
 2026-11-23에 격리된 MySQL 8과 Redis에서 기본 테스트 254건, Redis 통합 테스트 23건이 실패·생략 없이 통과했다. 최종 JAR와 웹 빌드를 연결한 Chrome 인수 테스트에서는 두 계정의 동시 편집, 발표 순서 변경, 준비 체크, SeaweedFS S3·ClamAV를 통한 첨부, 회차·스터디 종료와 탈퇴 직후 다운로드 차단을 확인했다.
 
