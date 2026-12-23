@@ -270,16 +270,15 @@ class StudySessionIntegrationTest {
     }
 
     @Test
-    void aMemberWhoLeftCannotConfirmButCanReleaseTheirReservation() {
+    void aMemberWhoLeftCannotConfirmTheirReservation() {
         long session = create();
         sessions.start(leader, study, session);
         var reserved = reserve(member, session, UUID.randomUUID());
         studies.leave(member, study);
 
         fails(() -> liveEntry.confirmReservation(member, study, session, reserved.reservationId(), JOINED_AT_MS), StudyErrorCode.STUDY_NOT_FOUND);
-        assertThat(db.queryForObject("select expires_at is not null from session_entry_seats where session_id=? and user_id=?",
-                Boolean.class, session, member)).isTrue();
-        assertThat(liveEntry.releaseReservation(member, session, reserved.reservationId(), JOINED_AT_MS)).isTrue();
+        assertThat(db.queryForObject("select count(*) from session_entry_seats where session_id=? and user_id is not null",
+                Integer.class, session)).isZero();
     }
 
     @ParameterizedTest
