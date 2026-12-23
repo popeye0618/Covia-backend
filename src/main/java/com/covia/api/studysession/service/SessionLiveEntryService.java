@@ -8,8 +8,8 @@ import com.covia.api.studysession.enums.SessionStatus;
 import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.repository.LiveDisconnectTasks;
 import com.covia.api.studysession.repository.SessionSeatRepository;
-import com.covia.api.studysession.repository.SessionSeatRepository.ConfirmedSeat;
 import com.covia.api.studysession.repository.SessionSeatRepository.RecordedConnection;
+import com.covia.api.studysession.repository.SessionSeatRepository.SeatSnapshot;
 import com.covia.api.studysession.repository.StudySessionRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -80,22 +80,18 @@ public class SessionLiveEntryService {
 
     @Transactional
     public boolean confirmReservation(long userId, long studyId, long sessionId, UUID reservationId, long joinedAtMs) {
-        return confirmReservation(userId, studyId, sessionId, reservationId, joinedAtMs, false);
+        return confirmReservation(userId, studyId, sessionId, reservationId, joinedAtMs, null);
     }
 
     @Transactional
-    boolean confirmListedParticipant(long userId, long studyId, long sessionId, UUID reservationId, long joinedAtMs) {
-        return confirmReservation(userId, studyId, sessionId, reservationId, joinedAtMs, true);
-    }
-
-    private boolean confirmReservation(long userId, long studyId, long sessionId, UUID reservationId, long joinedAtMs,
-                                       boolean fromList) {
+    boolean confirmReservation(long userId, long studyId, long sessionId, UUID reservationId, long joinedAtMs,
+                               SeatSnapshot heldBefore) {
         var session = sessionAccess.lockForLiveEntry(userId, studyId, sessionId);
         if (session.status() != SessionStatus.IN_PROGRESS) {
             return false;
         }
         requireNotBanned(sessionId, userId);
-        return seats.confirm(sessionId, userId, reservationId, joinedAtMs, fromList);
+        return seats.confirm(sessionId, userId, reservationId, joinedAtMs, heldBefore);
     }
 
     @Transactional
@@ -104,12 +100,16 @@ public class SessionLiveEntryService {
     }
 
     @Transactional
-    public boolean holdMissing(ConfirmedSeat seat) {
+    public boolean holdMissing(SeatSnapshot seat) {
         return seats.holdIfUnchanged(seat);
     }
 
     public Optional<RecordedConnection> findRecordedConnection(long userId, long sessionId, UUID reservationId) {
         return seats.findRecordedConnection(sessionId, userId, reservationId);
+    }
+
+    Optional<SeatSnapshot> reread(SeatSnapshot before) {
+        return seats.reread(before);
     }
 
     @Transactional
