@@ -960,7 +960,8 @@ class RecordingTest(unittest.TestCase):
             "<details>\n<summary>로그</summary>\n<p>통과</p>\n</details>", "<h3>테스트</h3>\n<table><tr><td>64</td></tr></table>",
             '<p><code class="notranslate">&lt;details&gt;</code></p>', '<p><a href="x"><img src="x" alt=""></a></p>',
             "<blockquote>\n<h2>검증 결과: 수정 필요</h2>\n</blockquote>\n<p>확인하지 못함</p>",
-            '<div align="center"><img src="x"><br></div><table><tbody><tr><td>\n<h2>전</h2>\n<p>200</p>\n</td></tr></tbody></table>',
+            '<div align="center"><img src="x"><br></div>',
+            '<table><tbody><tr><td>\n<h2>전</h2>\n<p>200</p>\n</td></tr></tbody></table>',
             "<p>줄<br>바꿈</p><hr><ul><li><input type='checkbox'> 글</li></ul>",
             "<ul>\n<li>\n<h1>제목</h1>\n</li>\n</ul>\n<p>글</p>", "<blockquote>\n<h2>결과</h2>\n<p>통과</p>\n</blockquote>")]
         for body in (describe(), template, linked, reordered, after, *written,
