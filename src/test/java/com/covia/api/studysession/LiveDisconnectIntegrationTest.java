@@ -132,6 +132,8 @@ class LiveDisconnectIntegrationTest {
         addToStudy(otherStudy, member);
         long otherSession = startSession(otherStudy);
         var otherSeat = connect(member, otherStudy, otherSession);
+        clearTasks(session);
+        clearTasks(otherSession);
 
         studies.leave(member, study);
 
@@ -186,6 +188,7 @@ class LiveDisconnectIntegrationTest {
         long withoutSeat = register();
         addToStudy(study, withoutSeat);
         connect(member, study, session);
+        clearTasks(session);
 
         studies.leave(withoutSeat, study);
         studies.leave(member, study);
@@ -199,6 +202,7 @@ class LiveDisconnectIntegrationTest {
     void leavingTheLiveRoomFreesTheSeatWhetherOrNotTheConnectionWasConfirmed(boolean confirmed) throws Exception {
         var reservation = confirmed ? connect(member, study, session) : reserve(member, study, session);
         var leaderSeat = connect(leader, study, session);
+        clearTasks(session);
 
         accepts(leaveLive(member, study, session, reservation));
 
@@ -209,6 +213,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void leavingTheLiveRoomTwiceRequestsOneDisconnect() throws Exception {
         var reservation = connect(member, study, session);
+        clearTasks(session);
 
         accepts(leaveLive(member, study, session, reservation));
         accepts(leaveLive(member, study, session, reservation));
@@ -221,7 +226,7 @@ class LiveDisconnectIntegrationTest {
         var old = connect(member, study, session);
         var current = switchDevice(member, study, session, old);
         var leaderSeat = connect(leader, study, session);
-        db.update("delete from live_disconnect_tasks where session_id=?", session);
+        clearTasks(session);
 
         accepts(leaveLive(member, study, session, old));
         accepts(leaveLive(member, study, session, leaderSeat));
@@ -233,6 +238,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void leavingAfterTheSessionEndedChangesNothing() throws Exception {
         var reservation = connect(member, study, session);
+        clearTasks(session);
         sessions.end(leader, study, session);
 
         accepts(leaveLive(member, study, session, reservation));
@@ -243,6 +249,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void leavingAfterTheStudyClosedIsRejectedAndKeepsTheRoomDeletion() throws Exception {
         var reservation = connect(member, study, session);
+        clearTasks(session);
         sessions.end(leader, study, session);
         studies.close(leader, study, 0);
 
@@ -260,6 +267,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void leavingAnInaccessibleStudyOrSessionIsNotFound() throws Exception {
         var reservation = connect(member, study, session);
+        clearTasks(session);
         long otherStudy = createStudy();
         long otherSession = startSession(otherStudy);
 
@@ -276,6 +284,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void leavingRequiresAMemberLoginAndACsrfToken() throws Exception {
         var reservation = connect(member, study, session);
+        clearTasks(session);
         var body = body(reservation);
 
         send(study, session, body, csrf()).andExpect(status().isUnauthorized());
@@ -291,11 +300,13 @@ class LiveDisconnectIntegrationTest {
     @ValueSource(booleans = {true, false})
     void confirmedSwitchDisconnectsOnlyTheOldDeviceAtOnce(boolean newDeviceConnected) {
         var old = connect(member, study, session);
+        clearTasks(session);
         assertThat(liveEntry.join(member, study, session, false, UUID.randomUUID(), null))
                 .isEqualTo(new SessionSeatDecision.SwitchRequired(old));
         assertThat(tasksOf(session)).as("전환을 확인하기 전").isEmpty();
 
         var current = switchDevice(member, study, session, old);
+        assertThat(tasksOf(session)).containsExactly(member);
         var connections = new ArrayList<>(List.of(connection(member, old)));
         if (newDeviceConnected) {
             assertThat(liveEntry.confirmReservation(member, study, session, current, JOINED_AT_MS + 1)).isTrue();
@@ -309,12 +320,52 @@ class LiveDisconnectIntegrationTest {
         assertThat(tasksOf(session)).isEmpty();
     }
 
+    /** 참가 알림을 놓치면 접속해 있어도 예약이 만료된다. 다시 입장하면 연결이 둘이 된다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void reenteringAfterTheReservationExpiredDisconnectsOnlyTheOldDevice(boolean seatTakenByAnother) {
+        var old = reserve(member, study, session);
+        expire(member);
+        var expectedSeats = new HashMap<Long, UUID>();
+        if (seatTakenByAnother) {
+            expectedSeats.put(leader, connect(leader, study, session));
+            assertThat(seatsOf(session)).as("만료된 자리를 다른 회원이 가져갔다").isEqualTo(expectedSeats);
+        }
+        clearTasks(session);
+
+        var current = connect(member, study, session);
+        expectedSeats.put(member, current);
+        var connections = new ArrayList<>(List.of(connection(member, old)));
+        expectedSeats.forEach((user, reservation) -> connections.add(connection(user, reservation)));
+        when(rooms.listConnections(session)).thenReturn(connections);
+        disconnects.processDue();
+
+        assertThat(removals()).containsExactly(connection(member, old));
+        assertThat(seatsOf(session)).isEqualTo(expectedSeats);
+        assertThat(tasksOf(session)).isEmpty();
+    }
+
+    @Test
+    void requestsThatReturnTheExistingReservationNeedNoDisconnect() {
+        var device = UUID.randomUUID();
+        var reserved = (SessionSeatDecision.Reserved) liveEntry.join(member, study, session, false, device, null);
+        clearTasks(session);
+
+        assertThat(liveEntry.join(member, study, session, false, device, null)).isEqualTo(reserved);
+        assertThat(tasksOf(session)).as("접속하기 전").isEmpty();
+
+        var reservation = reserved.reservationId();
+        assertThat(liveEntry.confirmReservation(member, study, session, reservation, JOINED_AT_MS)).isTrue();
+        assertThat(liveEntry.join(member, study, session, false, device, null))
+                .isEqualTo(new SessionSeatDecision.Connected(reservation));
+        assertThat(tasksOf(session)).as("접속한 뒤").isEmpty();
+    }
+
     /** 참가 알림이 늦으면 접속한 뒤에도 예약이 만료된 것으로 보일 수 있다. */
     @Test
     void connectionOfTheCurrentSeatIsKeptEvenIfItsReservationExpired() {
         var current = reserve(member, study, session);
-        db.update("update session_entry_seats set expires_at=utc_timestamp(6) - interval 1 minute where session_id=? and user_id=?",
-                session, member);
+        expire(member);
         tasks.enqueueMember(session, member);
         when(rooms.listConnections(session)).thenReturn(List.of(connection(member, current)));
 
@@ -327,6 +378,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void endingDeletesTheRoomOnceIfAnyoneEverEnteredEvenIfNobodyRemains() {
         var reservation = connect(member, study, session);
+        clearTasks(session);
         assertThat(liveEntry.releaseReservation(member, session, reservation, JOINED_AT_MS)).isTrue();
 
         sessions.end(leader, study, session);
@@ -345,7 +397,9 @@ class LiveDisconnectIntegrationTest {
     @Test
     void rolledBackChangesLeaveNoTasks() {
         var reservation = connect(member, study, session);
+        clearTasks(session);
         var changes = Map.<String, Runnable>of(
+                "입장", () -> reserve(leader, study, session),
                 "스터디 나가기", () -> studies.leave(member, study),
                 "화상 나가기", () -> liveEntry.leave(member, study, session, reservation),
                 "기기 전환", () -> switchDevice(member, study, session, reservation),
@@ -389,13 +443,14 @@ class LiveDisconnectIntegrationTest {
     @Test
     void connectionOfASeatTakenDuringTheLookupIsKept() {
         tasks.enqueueMember(session, member);
+        long first = taskIds(session).getFirst();
         when(rooms.listConnections(session)).thenAnswer(call -> List.of(connection(member, connect(member, study, session))));
 
         disconnects.processDue();
 
         assertThat(removals()).isEmpty();
         assertThat(seatsOf(session)).containsOnlyKeys(member);
-        assertThat(tasksOf(session)).isEmpty();
+        assertThat(taskIds(session)).as("다시 입장하며 생긴 작업은 다음에 처리한다").doesNotContain(first);
     }
 
     @Test
@@ -452,6 +507,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void liveKitIsCalledWithoutHoldingADatabaseConnection() {
         connect(member, study, session);
+        clearTasks(session);
         tasks.enqueueMember(session, leader);
         tasks.enqueueRoom(session);
         var holding = new ArrayList<Boolean>();
@@ -552,6 +608,16 @@ class LiveDisconnectIntegrationTest {
         }
         assertThat(seatsOf(first)).isEmpty();
         assertThat(seatsOf(second)).isEmpty();
+    }
+
+    private void expire(long userId) {
+        db.update("update session_entry_seats set expires_at=utc_timestamp(6) - interval 1 minute where session_id=? and user_id=?",
+                session, userId);
+    }
+
+    /** 준비하며 입장할 때 생긴 작업을 지워, 확인하려는 동작이 남긴 작업만 보이게 한다. */
+    private void clearTasks(long sessionId) {
+        db.update("delete from live_disconnect_tasks where session_id=?", sessionId);
     }
 
     private static LiveRoomClient.Connection connection(long userId, UUID reservationId) {

@@ -152,6 +152,8 @@ class WithdrawalIntegrationTest {
         startSession(leader, alreadyLeft);
         jdbc.update("update study_members set member_status='LEFT', left_at=now() where study_id=? and user_id=?",
                 alreadyLeft, owner);
+        clearDisconnectTasks(owner);
+        clearDisconnectTasks(leader);
 
         withdraw(login(), PASSWORD).andExpect(status().isOk());
 
@@ -165,7 +167,7 @@ class WithdrawalIntegrationTest {
 
     /** 탈퇴가 스터디를 독점하면, 여러 스터디를 함께 하는 회원들이 동시에 탈퇴할 때 서로를 기다리다 실패할 수 있다. */
     @Test
-    void doesNotWaitForAnotherMembersWithdrawalFromTheSameStudy() throws Exception {
+    void withoutALiveSessionDoesNotWaitForAnotherMembersWithdrawalFromTheSameStudy() throws Exception {
         long leader = register(UUID.randomUUID() + "@example.test");
         long other = register(UUID.randomUUID() + "@example.test");
         long shared = study(leader, owner);
@@ -235,6 +237,7 @@ class WithdrawalIntegrationTest {
         long joined = study(other, owner);
         long session = startSession(other, joined);
         enter(owner, joined, session);
+        clearDisconnectTasks(owner);
         doThrow(new DataAccessResourceFailureException("injected")).when(tasks).enqueue(owner);
         withdraw(browser, PASSWORD).andExpect(status().isInternalServerError());
 
@@ -389,6 +392,11 @@ class WithdrawalIntegrationTest {
 
     private void enter(long userId, long studyId, long session) {
         liveEntry.join(userId, studyId, session, false, UUID.randomUUID(), null);
+    }
+
+    /** 준비하며 입장할 때 생긴 작업을 지워, 탈퇴가 남긴 작업만 보이게 한다. */
+    private void clearDisconnectTasks(long userId) {
+        jdbc.update("delete from live_disconnect_tasks where user_id=?", userId);
     }
 
     private List<Long> disconnectTasks(long userId) {

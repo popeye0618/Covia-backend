@@ -1,6 +1,8 @@
 package com.covia.api.studysession;
 
+import com.covia.api.auth.dto.WithdrawalIn;
 import com.covia.api.auth.security.LoginUserDetails;
+import com.covia.api.auth.service.WithdrawalService;
 import com.covia.api.global.error.CommonErrorCode;
 import com.covia.api.global.error.ErrorCode;
 import com.covia.api.study.dto.StudyCreateIn;
@@ -84,6 +86,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class LiveWebhookApiIntegrationTest {
     static final String KEY = "test-only-api-key";
     static final String SECRET = "test-only-api-secret-that-is-not-used-anywhere-else";
+    private static final String PASSWORD = "fixture";
     private static final String WEBHOOK = "/api/livekit/webhook";
 
     @Autowired JdbcTemplate db;
@@ -93,6 +96,7 @@ class LiveWebhookApiIntegrationTest {
     @Autowired LiveJoinService liveJoin;
     @Autowired SessionLiveEntryService liveEntry;
     @Autowired LiveDisconnectService disconnects;
+    @Autowired WithdrawalService withdrawal;
     @Autowired UserRegistration registration;
     @Autowired WebApplicationContext web;
     @MockitoBean LiveRoomClient rooms;
@@ -139,6 +143,7 @@ class LiveWebhookApiIntegrationTest {
     void clean() {
         db.update("delete from studies where created_by_user_id=?", leader);
         for (long id : accounts) {
+            db.update("delete from withdrawal_session_cleanup where user_id=?", id);
             db.update("delete from auth_identities where user_id=?", id);
             db.update("delete from users where id=?", id);
         }
@@ -263,6 +268,8 @@ class LiveWebhookApiIntegrationTest {
         }).when(rooms).remove(eq(session), any());
 
         disconnects.processDue();
+        // 다시 입장하며 남긴 작업까지 처리해도 새 연결은 유지된다.
+        disconnects.processDue();
 
         assertThat(room).containsOnlyKeys(rejoined.get().target());
         assertConfirmed(rejoined.get());
@@ -286,14 +293,16 @@ class LiveWebhookApiIntegrationTest {
         assertDisconnectedAndSeatReleased(connection);
     }
 
-    @Test
-    void lostConnectionOfAWithdrawnMemberStillHoldsTheSeat() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"CONNECTION_TIMEOUT", "PARTICIPANT_REMOVED"})
+    void lateEndOfAWithdrawnMembersConnectionLeavesTheSeatEmpty(String reason) throws Exception {
         var connection = connect(member);
-        db.update("update users set status='WITHDRAWN' where id=?", member);
+        withdrawal.withdraw(member, new WithdrawalIn(PASSWORD));
+        assertThat(occupiedSeats()).isZero();
 
-        accepts(event("participant_left", connection, "CONNECTION_TIMEOUT"));
+        accepts(event("participant_left", connection, reason));
 
-        assertHeldForTwoMinutes(connection);
+        assertThat(occupiedSeats()).isZero();
     }
 
     @Test
@@ -507,7 +516,7 @@ class LiveWebhookApiIntegrationTest {
     }
 
     private long register() {
-        long id = registration.registerEmail(UUID.randomUUID() + "@example.test", "{noop}fixture", "참가자");
+        long id = registration.registerEmail(UUID.randomUUID() + "@example.test", "{noop}" + PASSWORD, "참가자");
         accounts.add(id);
         return id;
     }
@@ -557,6 +566,11 @@ class LiveWebhookApiIntegrationTest {
                 select seat_no, device_id, reservation_id, expires_at, connection_joined_at_ms from session_entry_seats
                 where session_id=? and user_id=?
                 """, session, userId);
+    }
+
+    private int occupiedSeats() {
+        return db.queryForObject("select count(*) from session_entry_seats where session_id=? and user_id is not null",
+                Integer.class, session);
     }
 
     private boolean hasSeat(long userId) {
