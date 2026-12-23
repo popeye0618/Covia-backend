@@ -22,10 +22,12 @@ import merge
 import review
 
 PR = {"isCrossRepository": False, "state": "OPEN", "isDraft": False, "baseRefName": "main"}
-SECTIONS = {"한 줄 요약": "게스트가 화상에 들어간다.", "달라지는 점": "입장 버튼이 생긴다.", "결정할 것": "없음",
+SECTIONS = {"요약": "게스트가 화상에 들어간다.", "변경 사항": "입장 버튼이 생긴다.", "개발 AI가 정한 것": "없음",
             "되돌리는 방법": "이 PR을 되돌린다.", "확인한 것": "전체 테스트 통과", "확인하지 못한 것": "없음"}
 TEMPLATE = Path(__file__).parent.parent / "pull_request_template.md"
-FOLD = "<details><summary>기술 상세</summary>"
+KINDS = {"access": "권한", "data": "데이터", "settings": "설정·비용", "gate": "검증 규칙"}
+# 스크립트가 쓰는 문구는 사실만 적고 무엇을 하라고 안내하지 않는다.
+GUIDANCE = "하실 일|세요|[?？🟢🔴🟡🟠⚪]|<details"
 ORDINARY = "src/main/java/com/covia/api/study/A.java"  # 자동 머지할 수 있는 파일
 PROTECTED = "src/main/java/com/covia/api/auth/A.java"  # 사람이 머지하는 파일
 
@@ -172,55 +174,67 @@ def describe(changes=None, newline="\n"):
     return text.replace("\n", newline)
 
 
-# 접힌 영역이나 코드 블록 안에 있어서 읽는 사람이 놓치는 본문. 닫지 않으면 본문 끝까지 이어진다.
+# 접힌 영역이나 코드 블록 안에만 항목이 있는 본문. 닫지 않으면 본문 끝까지 이어진다.
 HIDDEN = tuple(text.format(describe()) for text in (
     "<details>\n<summary>예시</summary>\n\n{}\n\n</details>", "<details>\n\n{}", "```md\n{}\n```", "~~~\n{}\n~~~", "```\n{}",
     "~~~\n```\n{}\n~~~", "````\n```\n{}\n````"))
 
 
 def finding(severity="blocking", **changes):
-    return {"severity": severity, "file": "a/B.java", "line": 3, "title": "제목", "scenario": "문제",
-            "suggestion": "제안", "impact": "영향", "repeated": False, **changes}
+    return {"severity": severity, "file": "a/B.java", "line": 3, "title": "제목", "scenario": "상황",
+            "suggestion": "방향", "impact": "결과", "repeated": False, **changes}
 
 
-def question(kind="access", **changes):
-    return {"kind": kind, "question": "질문", "risk": "위험", "file": "a/C.java", "line": 5, **changes}
+def change(kind="access", **changes):
+    return {"kind": kind, "change": "바뀜", "risk": "위험", "file": "a/C.java", "line": 5, **changes}
 
 
-def result(*findings, asks=()):
-    return {"summary": "확인함", "needs_human": list(asks), "findings": list(findings)}
+def result(*findings, changes=(), detail="코드를 읽음", summary="확인함"):
+    return {"summary": summary, "detail": detail, "changes": list(changes), "findings": list(findings)}
 
 
-def comment(results, sections=None, files=(ORDINARY,), newline="\n", previous=None):
-    """(상태, 사람 확인 여부, 접지 않은 부분, 접은 부분)을 반환한다."""
-    state, needs_human, body = review.render(results, "abcdef1234", "https://example.test/r",
-                                             describe(sections, newline), list(files), previous)
-    shown, fold, hidden = body.partition(FOLD)
-    if not shown.startswith(review.MARKER) or not fold:
-        raise AssertionError(body)
-    return state, needs_human, shown.removeprefix(review.MARKER).strip(), hidden
+def reviews(**given):
+    """적지 않은 검증자는 문제를 찾지 못한 것으로 채운다."""
+    return {name: given.get(name, result()) for name in review.NAMES}
 
 
-def body(*args, **kwargs):
-    """다음 검증에 previous로 넘길 댓글."""
-    _, _, shown, hidden = comment(*args, **kwargs)
-    return f"{review.MARKER}\n{shown}\n\n{FOLD}{hidden}"
-
-
-def action(shown):
-    return next(line for line in shown.splitlines() if line.startswith("**하실 일:**"))
+def comment(results, files=(ORDINARY,), previous=None):
+    """댓글 본문. GitHub에서 표나 제목이 앞 문단에 붙어 깨지지 않는지도 확인한다."""
+    text = review.render(results, "abcdef1234", "https://example.test/r", list(files), previous)[2]
+    lines = text.splitlines()
+    for before, line in zip(lines, lines[1:]):
+        joined = line.startswith("**[") and before or line.startswith("|") and before and before[0] not in "|#"
+        if joined or before.startswith("|") and line and line[0] != "|":
+            raise AssertionError(f"앞줄에 붙음: {before!r} {line!r}")
+    return text
 
 
 def structure(text):
-    """제목, 구분선, 코드 블록을 만드는 줄. 목록이나 인용 안에서도 만들어진다."""
-    return [line for line in text.splitlines() if re.match(
-        r"(?:\s|>|[-*+]\s|\d+[.)]\s)*(?:#{1,6}(?:\s|$)|```|~~~|(?:=+|-+|([-*_])(?:\s*\1){2,})\s*$)", line)]
+    """제목, 구분선, 코드 블록을 만드는 줄과 지적의 제목 줄, 표의 줄 수. 목록이나 인용 안에서도 만들어진다."""
+    made = [line for line in text.splitlines() if re.match(
+        r"(?:\s|>|[-*+]\s|\d+[.)]\s)*(?:#{1,6}(?:\s|$)|```|~~~|(?:=+|-+|([-*_])(?:\s*\1){2,})\s*$)|\s*\*\*\[", line)]
+    return made, len(re.findall(r"^\|", text, re.M))
 
 
 def section(text, heading):
-    """heading으로 시작하는 제목부터 다음 제목 앞까지. 없으면 빈 문자열이다."""
-    found = re.search(rf"^{re.escape(heading)}.*?(?=^##|\Z)", text, re.M | re.S)
-    return found[0] if found else ""
+    """heading으로 시작하는 제목부터 같은 수준의 다음 제목 앞까지. 없으면 빈 문자열이다."""
+    level = heading.index(" ")
+    found = re.search(rf"^{re.escape(heading)}.*?(?=^#{{1,{level}}} |\Z)", text, re.M | re.S)
+    return found[0].strip() if found else ""
+
+
+def table(text, heading):
+    """heading 아래 표의 칸. 첫 줄은 열 이름이고 구분 줄은 뺀다."""
+    rows = [[cell.strip() for cell in re.split(r"(?<!\\)\|", line)[1:-1]]
+            for line in section(text, heading).splitlines() if line.startswith("|")]
+    if rows and not all(re.fullmatch(":?-+:?", cell) for cell in rows[1]):
+        raise AssertionError(rows)
+    return rows[:1] + rows[2:]
+
+
+def field(text, name, result="", mark="**["):
+    """한 분야의 상세 설명에서 지적과 주요 변경을 제목 줄부터 하나씩 나눈다."""
+    return [mark + part.strip() for part in section(text, f"#### {review.NAMES[name]} · {result}").split("\n" + mark)[1:]]
 
 
 class ParseTest(unittest.TestCase):
@@ -231,16 +245,16 @@ class ParseTest(unittest.TestCase):
         yield from ({**item, key: value} for key, values in wrong.items() for value in values)
 
     def test_malformed_output_is_rejected(self):
-        good = result(finding(), asks=[question()])
+        good = result(finding(), changes=[change()])
         self.assertEqual(good, review.parse(json.dumps(good)))
         self.assertEqual(result(), review.parse(json.dumps(result())))
         texts, lines = {"file": [None], "line": ["3", True, None]}, ["", None, {}]
-        bad = [*self.broken(good, summary=[None], needs_human=[*lines, ["질문"]], findings=[*lines, ["지적"]])]
+        bad = [*self.broken(good, summary=[None], detail=[None, []], changes=[*lines, ["변경"]], findings=[*lines, ["지적"]])]
         bad += [{**good, "findings": [finding(), item]} for item in self.broken(
             finding(), severity=["critical"], title=[None], scenario=[None], suggestion=[None], impact=[None],
             repeated=["false", 0, None], **texts)]
-        bad += [{**good, "needs_human": [question(), item]} for item in self.broken(
-            question(), kind=["other", None], question=[None], risk=[None], **texts)]
+        bad += [{**good, "changes": [change(), item]} for item in self.broken(
+            change(), kind=["other", None], change=[None], risk=[None], **texts)]
         for text in ("", "[]", *map(json.dumps, bad)):
             with self.subTest(text), self.assertRaises((ValueError, KeyError, TypeError)):
                 review.parse(text)
@@ -259,39 +273,34 @@ class ParseTest(unittest.TestCase):
             else:
                 self.assertEqual({str: "string", int: "integer", bool: "boolean"}[type(example)], schema["type"])
 
-        check(review.SCHEMA, result(finding(), asks=[question()]))
-        self.assertEqual({"access", "data", "settings", "gate"},
-                         set(review.SCHEMA["properties"]["needs_human"]["items"]["properties"]["kind"]["enum"]))
+        check(review.SCHEMA, result(finding(), changes=[change()]))
+        self.assertEqual(set(KINDS), set(review.SCHEMA["properties"]["changes"]["items"]["properties"]["kind"]["enum"]))
 
 
 class VerdictTest(unittest.TestCase):
-    def test_first_matching_verdict_wins(self):
-        asks, again = [question()], finding(repeated=True)
-        choice = {"결정할 것": "보관 기간을 정해 주세요."}
-        for results, files, state, title, *sections in (
-                ({"security": result(again, asks=asks), "tests": None}, [PROTECTED], "error", "⚪ 다시 검증 필요"),
-                ({}, [], "error", "⚪ 다시 검증 필요"),
-                ({"security": result(finding(), asks=asks), "tests": result(again)}, [PROTECTED],
-                 "failure", "🟠 결정 필요", choice),
-                ({"security": result(finding(), finding("advisory", repeated=True), asks=asks), "tests": result()},
-                 [PROTECTED], "failure", "🔴 수정 중", choice),
-                ({"security": result()}, [ORDINARY], "success", "🟡 확인 후 머지", choice),
-                ({"security": result(), "tests": result(asks=asks)}, [ORDINARY], "success", "🟡 확인 후 머지"),
-                ({"security": result()}, [ORDINARY, PROTECTED], "success", "🟡 확인 후 머지"),
-                ({"security": result(finding("advisory", repeated=True)), "tests": result()}, [ORDINARY],
-                 "success", "🟢 자동 머지"),
-                *(({"security": result()}, [ORDINARY], "success", "🟢 자동 머지", {"결정할 것": none})
-                  for none in ("- 없음", "없음.", "- 없음."))):
-            with self.subTest(title, files=files, sections=sections):
-                actual, needs_human, shown, _ = comment(results, *sections, files=files)
-                self.assertEqual((state, f"## {title}"), (actual, shown.splitlines()[0]))
-                if state == "success":
-                    self.assertIs("🟡" in title, needs_human)
+    def test_state_and_manual_merge_are_decided_separately(self):
+        changed, again = result(changes=[change()]), finding(repeated=True)
+        for results, files, state, title, manual in (
+                (reviews(security=result(finding()), tests=None), [ORDINARY], "error", "미완료", False),
+                (reviews(security=changed, tests=None), [ORDINARY], "error", "미완료", True),
+                ({}, [], "error", "미완료", False),
+                ({"security": result()}, [], "error", "미완료", False),
+                (reviews(tests=result(finding("advisory"), again)), [ORDINARY], "failure", "수정 필요", False),
+                (reviews(tests=result(finding())), [ORDINARY, PROTECTED], "failure", "수정 필요", True),
+                (reviews(tests=changed), [ORDINARY], "success", "통과", True),
+                (reviews(), [ORDINARY, PROTECTED], "success", "통과", True),
+                (reviews(tests=result(finding("advisory", repeated=True))), [ORDINARY], "success", "통과", False)):
+            with self.subTest(title, files=files, manual=manual):
+                actual, needs_human, text = review.render(results, "abcdef1234", "https://example.test/r", files, None)
+                self.assertEqual((state, manual), (actual, needs_human))
+                lines = [line for line in text.splitlines() if line]
+                self.assertEqual([review.MARKER, f"## 검증 결과: {title}"], lines[:2])
+                self.assertEqual(f"기준 커밋 abcdef1 · Codex · {'수동' if manual else '자동'} 머지 대상", lines[2].replace("`", ""))
 
     def test_path_rule_is_shared_with_the_merge_step(self):
         with mock.patch.object(merge, "AUTO", re.compile("^odd/")):
-            self.assertFalse(comment({"tests": result()}, files=["odd/a"])[1])
-            self.assertTrue(comment({"tests": result()}, files=[ORDINARY])[1])
+            for name, manual in (("odd/a", False), (ORDINARY, True)):
+                self.assertIs(manual, review.render(reviews(), "abcdef1", "r", [name], None)[1])
 
 
 class CommentTest(unittest.TestCase):
@@ -300,275 +309,208 @@ class CommentTest(unittest.TestCase):
         self.assertNotIn(-1, places, (parts, text))
         self.assertEqual(sorted(places), places, text)
 
-    def test_visible_part_leads_from_the_verdict_to_the_action(self):
-        """할 일이 있는 결론만 사람에게 행동을 요구한다."""
-        left = {"결정할 것": "보관 기간", "확인하지 못한 것": "실제 기기"}
-        for results, title, words, detail in (
-                ({"security": None, "tests": result()}, "⚪", ["없습니다"], [review.NAMES["security"]]),
-                ({"tests": result(finding(repeated=True))}, "🟠", ["개발 AI"], ["### 고칠 문제\n", "영향"]),
-                ({"tests": result(finding())}, "🔴", ["없습니다"], ["### 고칠 문제\n", "영향"]),
-                ({"tests": result(asks=[question()])}, "🟡", ["GitHub 검사", "머지", "개발 AI"],
-                 ["### 결정할 것", "보관 기간", "### 확인할 것 1개", "질문", "문제가 되면: 위험"]),
-                ({"tests": result()}, "🟢", ["없습니다"], [])):
-            with self.subTest(title):
-                _, _, shown, hidden = comment(results, {**left, **({"결정할 것": "없음"} if title == "🟢" else {})})
-                self.assertEqual(title == "🟡", "### 결정할 것" in shown)
-                self.assert_order(shown, f"## {title}", SECTIONS["한 줄 요약"], "**하실 일:**", *detail,
-                                  "### 확인하지 못한 것", "실제 기기")
-                for word in words:
-                    self.assertIn(word, action(shown))
-                self.assertEqual("없습니다" in words, "없습니다" in action(shown))
-                self.assertRegex(hidden, "기준 커밋 `?abcdef1`? · Codex")
+    def test_empty_parts_are_omitted(self):
+        self.assertEqual(["### 분야별 요약", "### 상세 설명"], re.findall("^### .*", comment(reviews()), re.M))
+        text = comment(reviews(tests=result(changes=[change()])), files=[PROTECTED])
+        self.assertEqual(["### 분야별 요약", "### 주요 변경", "### 수동 머지 대상 파일", "### 상세 설명"],
+                         re.findall("^### .*", text, re.M))
 
-    def test_headings_without_content_are_omitted(self):
-        _, _, shown, hidden = comment({"tests": result()})
-        self.assertEqual(["### 검증 요약"], re.findall("^###.*", shown + hidden, re.M))
+    def test_script_only_states_facts(self):
+        previous = comment(reviews(security=result(finding())))
+        for results in ({}, reviews(), reviews(tests=result(finding(repeated=True), finding("advisory"))),
+                        reviews(security=None, design=result(changes=[change()]), tests=result(changes=[change()])),
+                        reviews(tests=result(*[finding("advisory", scenario="상황 " * 300)] * 100, detail="글 " * 40000)),
+                        reviews(tests=result(*[finding(scenario="상황 " * 300)] * 100))):
+            self.assertNotRegex(comment(results, [PROTECTED] + [f"a/{n}" for n in range(60)], previous), GUIDANCE)
 
-    def test_unfinished_reviewers_are_named(self):
-        shown = comment({"quality": result(), "security": None, "tests": None})[2]
-        self.assertEqual({"security", "tests"}, {key for key, name in review.NAMES.items() if name in shown})
+    def test_every_reviewer_has_a_row_in_order(self):
+        rows = table(comment(reviews(
+            correctness=result(finding(), finding(repeated=True), finding("advisory", repeated=True), summary="겹침 있음"),
+            security=None, tests=result(finding("advisory"), summary="빠짐 없음"))), "### 분야별 요약")
+        self.assertEqual([["분야", "결과", "수정 필요", "참고", "요약"],
+                          ["코드 품질", "통과", "0", "0", "확인함"], ["정확성·동시성", "수정 필요", "2 (반복 1)", "1", "겹침 있음"],
+                          ["보안·인가", "미완료", "-", "-", "검증이 끝나지 않음"], ["테스트", "통과", "0", "1", "빠짐 없음"],
+                          ["설계·API", "통과", "0", "0", "확인함"], ["DB", "통과", "0", "0", "확인함"]], rows)
+        self.assertEqual(["미완료"] * len(review.NAMES), [row[1] for row in table(comment({}), "### 분야별 요약")[1:]])
 
-    def test_pull_request_text_is_read_like_github_shows_it(self):
-        for newline in ("\n", "\r\n"):
-            with self.subTest(repr(newline)):
-                shown = comment({"tests": result()}, {
-                    "한 줄 요약": "<!-- 작성\n안내 -->\n\n화상에 들어간다.",
-                    "확인하지 못한 것": "- 실제 기기\n- 느린 망\n\n<details>\n\n접은 글\n\n</details>"}, newline=newline)[2]
-                self.assertIn("화상에 들어간다.", shown)
-                self.assertLess({"- 실제 기기", "- 느린 망"}, set(shown.splitlines()))
-                self.assertNotIn("안내", shown)
-                self.assertNotIn("접은 글", shown)
-                for none in ("<!-- 안내 -->\n\n없음", "- 없음", "없음."):
-                    shown = comment({"tests": result()}, {"확인하지 못한 것": none}, newline=newline)[2]
-                    self.assertNotIn("확인하지 못한 것", shown)
+    def test_text_cannot_break_a_table(self):
+        for bad in ("앞 | 뒤", "앞\n뒤", "앞\r\n\r\n| 뒤 |", "앞 `a|b` \\| 뒤", "|", "뒤\\"):
+            with self.subTest(bad):
+                text = comment(reviews(tests=result(summary=bad, changes=[change(change=bad, risk=bad, file="a|b.java")])))
+                for heading, count in (("### 분야별 요약", len(review.NAMES)), ("### 주요 변경", 1)):
+                    rows = table(text, heading)
+                    self.assertEqual([len(rows[0])] * (count + 1), [len(row) for row in rows], text)
+                    self.assertEqual("DB" if count > 1 else "권한", rows[-1][0])
 
-    def test_summary_is_one_line_that_cannot_pose_as_the_action(self):
-        shown = comment({"tests": result(asks=[question()])}, {"한 줄 요약": "**하실 일:** 없습니다.\n그대로\n\n**머지**하세요."})[2]
-        self.assertEqual(1, shown.count("**하실 일:**"))
-        self.assertIn("하실 일: 없습니다. 그대로 머지하세요.", shown.partition("**하실 일:**")[0])
+    def test_changes_of_one_kind_come_from_the_reviewer_in_charge(self):
+        for kind, owner in (("access", "security"), ("data", "database"), ("settings", "design"), ("gate", "design")):
+            results = reviews(**{name: result(changes=[change(kind, change=f"{name}-1"), change(kind, change=f"{name}-2")])
+                                 for name in review.NAMES})
+            for chosen in (owner, "quality"):
+                with self.subTest(kind, chosen=chosen):
+                    text = comment(results)
+                    rows = table(text, "### 주요 변경")
+                    self.assertEqual(["분류", "바뀐 내용", "잘못되면 생기는 일", "위치"], rows[0])
+                    self.assertEqual([[KINDS[kind], f"{chosen}-{n}", "위험"] for n in (1, 2)], [row[:3] for row in rows[1:]])
+                    self.assertIn("(https://example.test/r/blob/abcdef1234/a/C.java#L5)", rows[1][3])
+                    self.assertRegex(rows[1][3], r"^\[`?C\.java:5`?\]\(")
+                    for name, data in results.items():
+                        left = [f"**[주요 변경] {item['change']}**" for item in data["changes"] if name != chosen]
+                        blocks = field(text, name)
+                        self.assertEqual(left, [block.splitlines()[0] for block in blocks])
+                        for block in blocks:
+                            for part in (KINDS[kind], "위험", "/a/C.java#L5)"):
+                                self.assertIn(part, block)
+                    results[owner] = result()
 
-    def test_one_question_per_kind_is_asked_by_the_reviewer_in_charge(self):
-        for kind, owner in (("access", "security"), ("gate", "security"), ("data", "database"), ("settings", "design")):
-            with self.subTest(kind):
-                results = {name: result(asks=[question(kind, question=f"{name} 질문"),
-                                              question(kind, question=f"{name} 다음")]) for name in review.NAMES}
-                self.assert_asks(results, f"{owner} 질문")
-                results[owner] = result()
-                self.assert_asks(results, "quality 질문")
+    def test_every_kind_of_change_is_in_the_table(self):
+        text = comment(reviews(security=result(changes=[change("access"), change("gate", change="규칙 완화")]),
+                               database=result(changes=[change("data"), change("access", change="다른 권한")])))
+        self.assertEqual({("권한", "바뀜"), ("검증 규칙", "규칙 완화"), ("데이터", "바뀜")},
+                         {tuple(row[:2]) for row in table(text, "### 주요 변경")[1:]})
+        self.assertEqual(["**[주요 변경] 다른 권한**"], [block.splitlines()[0] for block in field(text, "database")])
+        self.assertEqual([], field(text, "security"))
 
-    def assert_asks(self, results, *asked):
-        """asked만 접지 않은 부분에서 묻고, 나머지 질문은 개수를 알린 뒤 접은 부분에 남긴다."""
-        _, _, shown, hidden = comment(results)
-        every = {q["question"] for data in results.values() for q in data["needs_human"]}
-        self.assertIn(f"### 확인할 것 {len(asked)}개", shown)
-        self.assertEqual(set(asked), {text for text in every if text in shown})
-        rest = section(hidden, "### 다른 확인 질문")
-        self.assertEqual(set(), {text for text in every - set(asked) if text not in rest})
-        counts = [re.findall(r"(\d+)개", line) for line in shown.splitlines() if "질문" in line]
-        self.assertEqual([[str(len(every) - len(asked))]] if len(every) > len(asked) else [], [n for n in counts if n])
-
-    def test_every_kind_is_asked_with_its_code(self):
-        results = {"quality": result(asks=[question("data", question="이관 질문", file="a/D.sql", line=9)]),
-                   "security": result(asks=[question(question="접근 질문")])}
-        self.assert_asks(results, "이관 질문", "접근 질문")
-        shown = comment(results)[2]
-        for place in ("a/D.sql#L9", "a/C.java#L5"):
-            self.assertIn(f"(https://example.test/r/blob/abcdef1234/{place})", shown)
-
-    def test_questions_wait_while_there_are_problems_to_fix(self):
-        for results in ({"tests": result(finding(), asks=[question(question="접근 질문")])},
-                        {"tests": result(asks=[question(question="접근 질문")]), "security": None}):
-            _, _, shown, hidden = comment(results)
-            self.assertNotIn("확인할 것", shown)
-            self.assertIn("접근 질문", hidden)
-
-    def test_path_rule_alone_reassures_the_reader_only_about_documents(self):
-        for files, documents in ((["README.md", "docs/a.md"], True), ([ORDINARY, PROTECTED], False),
-                                 (["README.md", PROTECTED], False), (["docs/a.md.sh"], False),
-                                 (["README.md", "AGENTS.md"], False), (["CLAUDE.md"], False),
-                                 ([".github/review/common.md"], False)):
-            with self.subTest(files):
-                shown = comment({"tests": result()}, files=files)[2]
-                self.assertNotIn("### 확인할 것", shown)
-                self.assertEqual({name for name in files if name != ORDINARY}, {name for name in files if name in shown})
-                self.assertEqual(documents, "코드를 볼 필요" in shown)
-                # 첫 안내만 읽어도 확인을 건너뛰지 않아야 한다.
-                self.assertEqual(not documents, "개발 AI에게 확인" in action(shown))
-                self.assertEqual(not documents, self.tells_no_question(shown))
-        for results, sections in (({"tests": result(asks=[question()])}, {}), ({"tests": result()}, {"결정할 것": "기간"})):
-            shown = comment(results, sections, files=["README.md"])[2]
-            self.assertNotIn("코드를 볼 필요", shown)
-            self.assertNotIn("README.md", shown)
-
-    def tells_no_question(self, shown):
-        return any("검증자" in line and "질문" in line for line in shown.splitlines())
-
-    def test_decision_does_not_hide_files_nobody_asked_about(self):
-        shown = comment({"tests": result()}, {"결정할 것": "보관 기간"}, files=[ORDINARY, PROTECTED])[2]
-        self.assertIn("보관 기간", section(shown, "### 결정할 것"))
-        self.assertIn(PROTECTED, shown)
-        self.assertTrue(self.tells_no_question(shown))
-        for word in ("결정", "개발 AI에게 확인", "머지"):
-            self.assertIn(word, action(shown))
-
-    def test_long_file_list_is_counted(self):
+    def test_manual_files_are_listed_and_counted(self):
+        listed = section(comment(reviews(), [ORDINARY, PROTECTED]), "### 수동 머지 대상 파일")
+        self.assertIn(PROTECTED, listed)
+        self.assertNotIn(ORDINARY, listed)
         files = [f"config/{n:02}.xml" for n in range(65)]
-        _, _, shown, hidden = comment({"tests": result()}, files=files)
-        for text, listed, rest in ((shown, 10, 55), (section(hidden, "### 사람이 머지해야 하는 파일"), 50, 15)):
-            self.assertEqual(listed, sum(name in text for name in files))
-            self.assertRegex(text, rf"(?<!\d){rest}개")
+        listed = section(comment(reviews(), files), "### 수동 머지 대상 파일")
+        self.assertEqual(50, sum(name in listed for name in files))
+        self.assertRegex(listed, r"(?<!\d)15개")
 
-    def test_problems_on_one_line_are_grouped_only_in_the_visible_part(self):
-        results = {"security": result(finding(title="첫째", scenario="문제1", suggestion="제안1"),
-                                      finding(line=4, title="둘째", impact="다른 줄"),
-                                      finding(file="a/C.java", title="셋째", impact="다른 파일")),
-                   "tests": result(finding(title="넷째", scenario="문제4", suggestion="제안4", impact="또 다른 일"),
-                                   finding("advisory", title="의견", impact="의견의 영향"))}
-        _, _, shown, hidden = comment(results)
-        problems = section(shown, "### 고칠 문제\n")
-        self.assertEqual(3, len(re.findall("^- ", problems, re.M)))
-        for text in ("영향", "또 다른 일", "다른 줄", "다른 파일", review.NAMES["security"], review.NAMES["tests"]):
-            self.assertIn(text, problems)
-        self.assertEqual(1, problems.count(review.NAMES["tests"]))
-        self.assertNotIn("의견", shown)
-        kept = section(hidden, "### 머지 전 수정 (4)")
-        for text in ("첫째", "둘째", "셋째", "넷째", "영향", "또 다른 일", "다른 줄", "다른 파일", "문제: 문제1", "문제: 문제4", "제안: 제안1", "제안: 제안4",
-                     review.NAMES["security"], review.NAMES["tests"],
-                     *(f"https://example.test/r/blob/abcdef1234/{place}" for place in ("a/B.java#L4", "a/C.java#L3"))):
-            self.assertIn(text, kept)
-        self.assertEqual(2, kept.count("/a/B.java#L3)"))
-        self.assertIn("의견", section(hidden, "### 참고 의견 (1)"))
+    def test_details_start_with_what_failed(self):
+        text = comment(reviews(correctness=None, tests=result(finding()), database=result(finding()), security=None))
+        self.assertEqual(["테스트 · 수정 필요", "DB · 수정 필요", "정확성·동시성 · 미완료", "보안·인가 · 미완료",
+                          "코드 품질 · 통과", "설계·API · 통과"],
+                         re.findall("^#### (.*)", section(text, "### 상세 설명"), re.M))
 
-    def test_number_of_findings_is_not_presented_as_the_number_of_problems(self):
-        def introduction(results):
-            return re.split("^- ", section(comment(results)[2], "### 고칠 문제\n"), flags=re.M)[0]
+    def test_detail_keeps_its_lines_and_every_finding_is_explained(self):
+        text = comment(reviews(tests=result(
+            finding("advisory", title="의견", repeated=True), finding(title="첫째", file="a/D.java", line=7, impact="자리가 남음",
+                                                                    scenario="두 번 나감", suggestion="한 번만 처리"),
+            finding(title="둘째", repeated=True), detail="호출부를 읽음.\n\n- 하나\n- 둘\n\n남은 것은 없음.")))
+        written = section(text, "#### 테스트 · 수정 필요")
+        self.assertLess({"호출부를 읽음.", "- 하나", "- 둘", "남은 것은 없음."}, set(written.splitlines()))
+        self.assert_order(written, "호출부를 읽음.", "- 하나\n- 둘", "남은 것은 없음.", "**[")
+        blocks = field(text, "tests")
+        self.assertEqual(["**[수정 필요] 첫째**", "**[수정 필요 · 반복] 둘째**", "**[참고] 의견**"],
+                         [block.splitlines()[0] for block in blocks])
+        items = [line for line in blocks[0].splitlines()[1:] if line]
+        for item, label, value in zip(items, ("위치", "영향", "문제", "제안"), (
+                "(https://example.test/r/blob/abcdef1234/a/D.java#L7)", "자리가 남음", "두 번 나감", "한 번만 처리")):
+            self.assertRegex(item, rf"^\s*- .*{label}.*{re.escape(value)}")
+        self.assertEqual(4, len(items))
 
-        found = introduction({"security": result(finding(), finding(line=4), finding(line=5)), "tests": result(finding())})
-        self.assertEqual(["2", "4"], sorted(re.findall(r"\d+", found)))
-        self.assertIn("같은 문제", found)
-        self.assertNotRegex(introduction({"tests": result(finding(), finding("advisory"))}), r"\d|같은 문제")
+    def test_unfinished_field_keeps_its_unresolved_findings(self):
+        first = comment(reviews(
+            tests=result(finding(title="첫째 @someone <b>", repeated=True), finding(title="둘째", line=9), finding("advisory", title="의견"),
+                         changes=[change(change="표에 없는 변경")], detail="지난 설명"),
+            security=result(finding(title="다른 분야"), changes=[change()])))
+        second = comment(reviews(tests=None), previous=first)
+        self.assertEqual(field(first, "tests")[:2], field(second, "tests", "미완료"))
+        self.assertIn("이번 검증이 끝나지 않았습니다.", section(second, "#### 테스트 · 미완료"))
+        self.assertEqual(1, second.count("직전 검증에서 남은 지적:"))
+        for gone in ("의견", "표에 없는 변경", "지난 설명", "다른 분야"):
+            self.assertNotIn(gone, second)
+        third = comment(reviews(tests=None, security=None), previous=second)
+        self.assertEqual(section(second, "#### 테스트 · 미완료"), section(third, "#### 테스트 · 미완료"))
+        for text in (second, third):
+            self.assertEqual("검증이 끝나지 않음 · 직전 지적 2건 남음", table(text, "### 분야별 요약")[4][4])
+        self.assertEqual("검증이 끝나지 않음", table(third, "### 분야별 요약")[3][4])
+        self.assertEqual([], field(third, "security"))
+        self.assertEqual(1, third.count("직전 검증에서 남은 지적:"))
+        self.assertNotIn("직전 검증", comment(reviews(), previous=third))
 
-    def test_repeated_problem_comes_first(self):
-        results = {"quality": result(finding(line=1, impact="새 문제"), finding(line=2, impact="같은 줄")),
-                   "tests": result(finding(line=2, impact="같은 줄", repeated=True),
-                                   finding(line=9, impact="남은 문제", repeated=True))}
-        shown = comment(results)[2]
-        problems = section(shown, "### 고칠 문제\n")
-        self.assertEqual(2, problems.count("(반복)"))
-        self.assertLess(max(problems.index("같은 줄"), problems.index("남은 문제")), problems.index("새 문제"))
-        self.assertLess(problems.rindex("(반복)"), problems.index("새 문제"))
+    def test_previous_comment_in_another_format_is_harmless(self):
+        former = (f"{review.MARKER}\n## 🔴 수정 중\n\n<details><summary>기술 상세</summary>\n\n### 머지 전 수정 (1)\n\n- **옛 지적** · 테스트\n\n"
+                  "기준 커밋 `1234567` · Codex\n\n</details>")
+        text = comment(reviews(tests=None), previous=former)
+        self.assertEqual(comment(reviews(tests=None)), text)
 
-    def test_blocking_problems_are_kept_for_the_next_review_even_if_it_is_incomplete(self):
-        _, _, shown, hidden = comment({"tests": result(finding(title="남은 지적")), "security": None})
-        self.assertNotIn("고칠 문제", shown)
-        self.assertIn("남은 지적", section(hidden, "### 머지 전 수정 (1)"))
-
-    def test_incomplete_reviews_carry_the_previous_blocking_problems(self):
-        carried = "### 직전 검증의 머지 전 수정"
-
-        def problems(text):
-            return section(text, "### 머지 전 수정").partition("\n")[2].strip()
-
-        first = body({"tests": result(finding(title="첫째 @someone <b>"), finding(line=9, title="둘째"),
-                                      finding("advisory", title="의견")), "security": result(asks=[question()])})
-        second = body({"tests": None, "security": result(finding(title="셋째"))}, previous=first)
-        self.assertIn(problems(first), section(second, carried))
-        self.assertNotIn("첫째", problems(second))
-        third = body({"tests": None, "security": None}, previous=second)
-        fourth = body({"tests": None, "security": None}, previous=third)
-        for text in (third, fourth):
-            for kept in (problems(first), problems(second)):
-                self.assertEqual(1, section(text, carried).count(kept))
-            self.assertNotIn("의견", text)
-            for once in (carried, "기준 커밋", "</details>"):
-                self.assertEqual(1, text.count(once), once)
-        for results in ({"tests": result()}, {"tests": result(finding())}):
-            self.assertNotIn(carried, body(results, previous=fourth))
-        self.assertNotIn(carried, body({"tests": None}, previous=body({"tests": result()})))
-
-    def test_previous_problems_are_read_from_the_former_format(self):
-        former = (f"{review.MARKER}\n## ❌ 수정 필요\n기준 커밋 `1234567` · Codex\n\n### 머지 전 수정 (1)\n- **옛 지적** · DB\n\n"
-                  "<details><summary>참고 의견 1개 (머지를 막지 않음)</summary>\n\n- **의견** · DB\n\n</details>\n\n"
-                  "### 검증 요약\n- **DB:** 확인함")
-        hidden = comment({"database": None}, previous=former)[3]
-        self.assertIn("- **옛 지적** · DB", section(hidden, "### 직전 검증의 머지 전 수정"))
-        self.assertNotIn("의견", hidden)
-        self.assertNotIn("<details>", hidden)
-
-    def test_long_comment_keeps_the_visible_part_and_blocking_problems(self):
-        sections = {name: text * 10000 for name, text in (("한 줄 요약", "가"), ("결정할 것", "나"), ("확인하지 못한 것", "다"))}
-        blocking = [finding(line=n, title=f"지적{n:02}", suggestion="끝까지") for n in range(25)]
-        extra = [finding("advisory", scenario="긴 설명 " * 100) for _ in range(300)]
-        previous = body({"tests": result(finding(title="직전 지적"))})
-        for short, kept in (({"tests": result(*blocking)}, "### 머지 전 수정"), ({"tests": result(asks=[question()])}, ""),
-                            ({"tests": result(*blocking), "security": None}, "### 직전 검증의 머지 전 수정")):
-            with self.subTest(kept):
-                long = {**short, "tests": {**short["tests"], "findings": short["tests"]["findings"] + extra}}
-                expected, actual = (comment(results, sections, previous=previous) for results in (short, long))
-                self.assertEqual(expected[:3], actual[:3])
-                for heading in filter(None, {"### 머지 전 수정", kept}):
-                    self.assertEqual(section(expected[3], heading).strip(), section(actual[3], heading).strip())
-                self.assertEqual(len(short["tests"]["findings"]), actual[3].count("제안: 끝까지"))
-                # GitHub의 제한은 65,536자다.
-                self.assertLessEqual(sum(map(len, (review.MARKER, FOLD, *actual[2:]))), 65000)
-
-    def test_long_pull_request_text_is_cut_and_points_to_the_description(self):
-        for name in ("한 줄 요약", "결정할 것", "확인하지 못한 것"):
-            with self.subTest(name):
-                shown = comment({"tests": result()}, {name: "뷁" * 3000})[2]
-                self.assertEqual((3000, False), (shown.count("뷁"), "PR 본문" in shown))
-                shown = comment({"tests": result()}, {name: "뷁" * 5000})[2]
-                self.assertIn("PR 본문", shown)
-                self.assertTrue(2900 <= shown.count("뷁") <= 3000, shown.count("뷁"))
-
-    def test_many_problems_are_counted_but_repeated_ones_are_shown(self):
-        findings = [finding(line=n, title=f"지적{n:02}", impact=f"영향{n:02}", repeated=n == 25) for n in range(1, 26)]
-        _, _, shown, hidden = comment({"tests": result(*findings)})
-        problems = section(shown, "### 고칠 문제\n")
-        self.assertEqual(20, len(re.findall(r"영향\d\d", problems)))
-        self.assertIn("영향25", problems)
-        self.assertRegex(problems.rstrip().splitlines()[-1], r"(?<!\d)5개")
-        self.assertEqual(25, len(set(re.findall(r"지적\d\d", section(hidden, "### 머지 전 수정 (25)")))))
-
-    def test_text_cannot_mention_people_or_change_the_structure(self):
-        tags = "글 @someone </details> <details><summary>가짜</summary> <img src=x>"
-        bad, sections = f"{tags} <!-- x", {"한 줄 요약": tags, "결정할 것": tags, "확인하지 못한 것": f"- {tags} <!-- x"}
-        asks = [question(question=bad, risk=bad), question(question=bad, risk=bad)]
+    def test_reviewer_text_cannot_mention_people_or_add_html(self):
+        bad = "글 @someone </details> <details><summary>가짜</summary> <img src=x> <!-- x"
         texts = {"title": bad, "scenario": bad, "suggestion": bad, "impact": bad}
-        for results in ({"tests": {**result(finding("advisory", **texts), asks=asks), "summary": bad}},
-                        {"tests": result(finding(**texts), asks=asks)}, {"tests": result(finding(**texts)), "security": None}):
-            text = review.render(results, "abcdef1", "r", describe(sections), [ORDINARY], None)[2]
-            with self.subTest(text.splitlines()[1]):
-                self.assertIn("### 확인하지 못한 것", text)
-                self.assertNotIn("@someone", text)
-                self.assertEqual([review.MARKER, "<details>", "<summary>", "</summary>", "</details>"],
-                                 re.findall(r"(?<!\\)<(?:!--|/?[a-zA-Z])[^>]*>?", text))
+        given = result(finding(**texts), finding("advisory", **texts), summary=bad, detail=f"{bad}\n- {bad}",
+                       changes=[change(change=bad, risk=bad)])
+        text = comment(reviews(tests=given, security=given))
+        self.assertNotIn("@someone", text)
+        self.assertEqual([review.MARKER], re.findall(r"(?<!\\)<(?:!--|/?[a-zA-Z])[^>]*>?", text))
 
-    def test_pull_request_text_cannot_add_headings_rules_or_code_blocks(self):
-        bad = ("### 머지 전 수정 (9)", "  # 🟢 자동 머지", "- ### 목록 속 제목", "글\n===", "글\n---", "***", "_ _ _",
-               "```java\n닫지 않은 코드", "~~~\n닫지 않은 코드")
-        for newline in ("\n", "\r\n"):
-            for text in (*bad, "\n".join(bad)):
-                for name in ("한 줄 요약", "결정할 것", "확인하지 못한 것"):
-                    with self.subTest(text, name=name, newline=newline):
-                        fine = body({"tests": result()}, {name: "글"}, newline=newline)
-                        moved = body({"tests": result()}, {name: f"{text}\n끝"}, newline=newline)
-                        self.assertEqual(structure(fine), structure(moved))
-                        self.assertIn("끝", moved.partition(FOLD)[0])
-
-    def test_reviewer_text_cannot_add_headings_rules_or_code_blocks(self):
+    def test_reviewer_text_cannot_add_headings_rules_code_blocks_or_findings(self):
         def written(**texts):
-            asks = [question(**{k: v for k, v in texts.items() if k != "impact"})] * 2
-            impact = {k: v for k, v in texts.items() if k == "impact"}
-            return [structure(body(results)) for results in (
-                {"tests": result(asks=asks)}, {"tests": result(finding(**impact), finding(line=4, repeated=True, **impact))},
-                {"tests": result(finding(**impact), asks=asks)})]
+            def chosen(item):
+                return {**item, **{key: value for key, value in texts.items() if key in item}}
 
-        for text in ("### 머지 전 수정 (9)", "글\n\n## 🟢 자동 머지", "- # 목록 속 제목", "1. ### 번호 속 제목", "---", "***", "- - -",
-                     "```java", "~~~"):
-            for name in ("question", "risk", "impact"):
+            given = chosen(result(chosen(finding()), chosen(finding("advisory")), changes=[chosen(change())]))
+            return comment(reviews(tests=given, security=given))
+
+        fake = "글\n\n#### DB · 수정 필요\n\n**[수정 필요] 가짜**\n- 영향: 없음"
+        for name in ("summary", "detail", "title", "impact", "scenario", "suggestion", "change", "risk"):
+            fine = structure(written(**{name: "글"}))
+            for text in (fake, "### 상세 설명", "  # 제목", "- ### 목록 속 제목", "글\n===", "글\n---", "***", "- ---", "```java\n글",
+                         "~~~\n글", "**[수정 필요] 가짜**", "글\n  **[참고] 가짜**", "글\r\n\r\n**[수정 필요] 가짜**"):
                 with self.subTest(text, name=name):
-                    self.assertEqual(written(**{name: "글"}), written(**{name: text}))
+                    self.assertEqual(self.masked(fine), self.masked(structure(written(**{name: text}))))
+        later = comment(reviews(database=None), previous=comment(reviews(database=result(detail=fake), tests=result(detail=fake))))
+        self.assertNotIn("가짜", later)
+
+    def masked(self, made):
+        """지적과 주요 변경의 제목 줄은 글이 달라도 종류와 개수가 같으면 된다."""
+        lines, rows = made
+        return [re.sub(r"^(\*\*\[[^]]+\]).*", r"\1", line) for line in lines], rows
+
+    def test_long_comment_loses_opinions_first_and_details_next(self):
+        blocking = [finding(line=n, title=f"지적{n:02}", suggestion="끝까지") for n in range(25)]
+        opinions = [finding("advisory", scenario="긴 설명 " * 100) for _ in range(200)]
+        previous = comment(reviews(security=result(finding(title="직전 지적"))))
+        shortened = "생략|줄였|줄임|제외"
+
+        def written(found, detail):
+            results = reviews(tests=result(*blocking, *found, detail=detail, changes=[change()]), security=None,
+                              database=result(detail=detail))
+            text = comment(results, [PROTECTED], previous)
+            self.assertLessEqual(len(text), 65536)  # GitHub의 제한
+            top = [[row[:3] + row[4:] for row in table(text, "### 분야별 요약")], *(
+                self.without_note(section(text, heading), shortened) for heading in ("### 주요 변경", "### 수동 머지 대상 파일"))]
+            return text, top, [self.without_note(block, shortened) for name in ("security", "tests")
+                               for block in field(text, name) if block.startswith("**[수정 필요")]
+
+        whole, top, kept = written([], "짧은 설명")
+        self.assertEqual(26, len(kept))
+        self.assertNotRegex(whole, shortened)
+        for found, detail in ((opinions, "짧은 설명"), ([], "설명 " * 40000), (opinions, "설명 " * 40000)):
+            with self.subTest(opinions=len(found), detail=len(detail)):
+                text, *rest = written(found, detail)
+                self.assertRegex(text, shortened)
+                self.assertEqual([top, kept], rest)
+                if len(detail) < 100:
+                    self.assertEqual(2, text.count(detail), "참고 의견보다 상세 설명을 먼저 줄임")
+                # 줄인 댓글에서도 다음 검증이 지적을 이어받는다.
+                later = field(comment(reviews(tests=None), previous=text), "tests")
+                self.assertEqual(kept[1:], [self.without_note(b, shortened) for b in later])
+
+    def without_note(self, block, note):
+        return "\n".join(line for line in block.splitlines() if not re.search(note, line)).strip()
+
+    def test_too_many_blocking_findings_are_cut_with_a_note(self):
+        found = [finding(line=n, title=f"지적{n:03}", scenario="긴 설명 " * 200) for n in range(200)]
+        results = reviews(tests=result(*found, changes=[change()]))
+        text = comment(results, [PROTECTED])
+        self.assertLessEqual(len(text), 65536)
+        def notes(written):
+            return {line for line in written.splitlines() if re.search("생략|줄였|줄임|제외|잘[렸랐라린]", line)}
+
+        # 참고 의견만 줄인 댓글과 구별할 수 있어야 한다.
+        only_opinions = comment(reviews(tests=result(*[finding("advisory", scenario="긴 설명 " * 200)] * 200)))
+        only_details = comment(reviews(tests=result(detail="설명 " * 40000)))
+        self.assertTrue(notes(text) - notes(only_opinions) - notes(only_details))
+        self.assertEqual(200, int(table(text, "### 분야별 요약")[4][2]))
+        for heading in ("### 주요 변경", "### 수동 머지 대상 파일"):
+            self.assertTrue(section(text, heading))
+        self.assertEqual("**[수정 필요] 지적000**", field(text, "tests")[0].splitlines()[0])
+        self.assertGreater(len(field(text, "tests")), 20)
 
 
 class RunTest(unittest.TestCase):
@@ -760,7 +702,7 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(2, code)
         self.assertEqual(["pending", "error"], self.states)
         self.assertEqual("security", returned[-1])
-        self.assertIn(review.NAMES["security"], self.comments[0].partition(FOLD)[0])
+        self.assertIn(f"#### {review.NAMES['security']} · 미완료", self.comments[0])
 
     def test_interrupt_ends_every_agent_and_never_records_success(self):
         self.plan(holds=True)
@@ -896,10 +838,10 @@ class RecordingTest(unittest.TestCase):
 
     def test_comment_is_written_before_the_final_status(self):
         for data, state, description, code in (
-                (result(), "success", "통과", 0), (result(asks=[question()]), "success", review.HUMAN, 0),
+                (result(), "success", "통과", 0), (result(changes=[change()]), "success", review.HUMAN, 0),
                 (result(finding()), "failure", "수정 필요", 1),
                 (result(finding(repeated=True)), "failure", "수정 필요", 1), (None, "error", "검증 미완료", 2)):
-            self.assertEqual(code, self.execute({"tests": data}))
+            self.assertEqual(code, self.execute(reviews(tests=data)))
             self.assertEqual(["pending", "comment", state], self.events)
             self.assertEqual(f"description={description}", self.description)
 
@@ -912,15 +854,13 @@ class RecordingTest(unittest.TestCase):
         mocks["inspect"].assert_not_called()
 
     def test_human_request_is_passed_to_the_merge_step(self):
-        self.execute({"security": result(asks=[question()])})
+        self.execute(reviews(security=result(changes=[change()])))
         self.assertIn(merge.AI_HUMAN, self.description)
-        self.execute({"security": result()}, bodies=[describe({"결정할 것": "보관 기간"})] * 2)
-        self.assertIn(merge.AI_HUMAN, self.description)
-        self.execute({"security": result()})
+        self.execute(reviews())
         self.assertNotIn(merge.AI_HUMAN, self.description)
 
-    def test_problems_in_the_existing_comment_survive_an_incomplete_review(self):
-        self.assertEqual(2, self.execute({"tests": None}, previous=body({"tests": result(finding(title="남은 지적"))})))
+    def test_findings_in_the_existing_comment_survive_an_incomplete_review(self):
+        self.assertEqual(2, self.execute(reviews(tests=None), previous=comment(reviews(tests=result(finding(title="남은 지적"))))))
         self.assertIn("남은 지적", self.comment)
 
     def test_changed_files_include_the_old_name_of_a_moved_file(self):
@@ -931,7 +871,7 @@ class RecordingTest(unittest.TestCase):
                 review.run("git", "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "gc.auto=0",
                            "-c", "maintenance.auto=false", *args, cwd=folder)
 
-            def change(name, act):
+            def merged(name, act):
                 """main에서 갈라진 브랜치의 변경을 GitHub처럼 main과 합친다."""
                 git("checkout", "-qb", name)
                 act()
@@ -949,33 +889,33 @@ class RecordingTest(unittest.TestCase):
             (root / moved).write_text("class A {\n    int first;\n    int second;\n}\n")
             git("add", "-A")
             git("commit", "-qm", "base")
-            change("move", lambda: (root / moved).rename(root / ORDINARY))
-            self.execute({"tests": result()}, repository=folder)
+            merged("move", lambda: (root / moved).rename(root / ORDINARY))
+            self.execute(reviews(), repository=folder)
             self.assertIn(merge.AI_HUMAN, self.description)
-            self.assertIn(moved, self.comment)
+            self.assertIn(moved, section(self.comment, "### 수동 머지 대상 파일"))
 
             (root / korean).parent.mkdir(parents=True)
-            change("korean", lambda: (root / korean).write_text("class B {}\n"))
-            self.execute({"tests": result()}, repository=folder)
+            merged("korean", lambda: (root / korean).write_text("class B {}\n"))
+            self.execute(reviews(), repository=folder)
             self.assertNotIn(merge.AI_HUMAN, self.description, "한글 파일 이름을 잘못 읽음")
 
     def assert_refused(self, body, *missing):
         """Codex를 실행하지 않고, 빠진 항목만 모두 알린다."""
         with self.assertRaises(review.Stop) as stopped:
-            self.execute({"tests": result()}, bodies=[body, body])
+            self.execute(reviews(), bodies=[body, body])
         self.inspect.assert_not_called()
         self.assertNotIn(self.events[-1:], (["pending"], ["success"]))
         self.assertEqual(set(missing), {name for name in SECTIONS if name in str(stopped.exception)})
 
     def test_incomplete_description_is_refused_before_the_review(self):
         template = TEMPLATE.read_text(encoding="utf-8")
-        for body in ("", template, template.replace("\n", "\r\n")):
+        for body in (None, "", template, template.replace("\n", "\r\n")):
             self.assert_refused(body, *SECTIONS)
         for newline in ("\n", "\r\n"):
-            self.assert_refused(describe({"결정할 것": None, "확인한 것": "<!-- 테스트\n## 결과 -->"}, newline),
-                                "결정할 것", "확인한 것")
-        self.assert_refused(describe({"확인하지 못한 것": "\n<details>\n\n접은 글\n\n</details>"}), "확인하지 못한 것")
-        self.assert_refused(describe().replace("## 달라지는 점", "### 달라지는 점"), "달라지는 점")
+            self.assert_refused(describe({"개발 AI가 정한 것": None, "확인한 것": "<!-- 테스트\n## 결과 -->"}, newline),
+                                "개발 AI가 정한 것", "확인한 것")
+        self.assert_refused(describe().replace("## 변경 사항", "### 변경 사항"), "변경 사항")
+        self.assert_refused(describe({"되돌리는 방법": "```\n## 확인한 것\n통과\n```", "확인한 것": None}), "확인한 것")
         for body in HIDDEN:
             with self.subTest(body):
                 self.assert_refused(body, *SECTIONS)
@@ -987,20 +927,18 @@ class RecordingTest(unittest.TestCase):
         # 닫힌 뒤의 제목은 다시 항목이다.
         after = [f"{closed}\n\n{describe()}" for closed in (
             "<details>\n\n접은 글\n\n</details>", "<details><summary>한 줄</summary>접은 글</details>", "```\n## 코드\n```", "~~~\n```\n~~~")]
-        for body in (filled, filled.replace("\n", "\r\n"), reordered, *after):
+        # 접힌 영역과 코드 블록도 항목 안에 있으면 내용이다.
+        inside = [describe({"확인한 것": text}) for text in (
+            "<details>\n<summary>로그</summary>\n\n통과\n\n</details>", "```\n## 통과\n```", "~~~\n통과\n~~~")]
+        for body in (filled, filled.replace("\n", "\r\n"), reordered, *after, *inside):
             with self.subTest(body):
-                self.assertEqual(0, self.execute({"tests": result()}, bodies=[body, body]))
-
-    def test_heading_in_a_code_block_does_not_end_the_section(self):
-        shown = comment({"tests": result()}, {"확인하지 못한 것": "```\n## 결정할 것\n예시\n```\n실제 기기"})[2]
-        self.assertIn("실제 기기", section(shown, "### 확인하지 못한 것"))
-        self.assertNotIn("### 결정할 것", shown)
+                self.assertEqual(0, self.execute(reviews(), bodies=[body, body]))
 
     def test_interrupted_review_never_records_success(self):
         for options in ({"later": {"isDraft": True}}, {"later": {"baseRefName": "dev"}}, {"heads": ("abc", "new")},
                         {"bodies": (describe(), describe() + "수정")}, {"comment_fails": True}):
             with self.assertRaises(review.Stop):
-                self.execute({"tests": result()}, **options)
+                self.execute(reviews(), **options)
             self.assertEqual(["pending", "error"], self.events)
 
 

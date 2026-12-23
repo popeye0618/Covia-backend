@@ -9,7 +9,7 @@ from unittest import mock
 
 import merge
 import review
-from test_review import HIDDEN, describe
+from test_review import GUIDANCE
 
 SHA = "abc"
 REPO = "o/r"
@@ -57,7 +57,7 @@ class MergeTest(unittest.TestCase):
         old: PR에 이미 있는 댓글. stuck: 댓글을 지우지 못한다. self.left에는 끝난 뒤의 댓글이 남는다."""
         self.calls, self.comments, self.requests, self.remote = [], [], [], SHA
         self.left, self.deleted = list(old), []
-        info = {"number": 7, "state": "open", "draft": False, "body": describe(),
+        info = {"number": 7, "state": "open", "draft": False,
                 "base": {"ref": "main", "repo": {"node_id": "R_1"}},
                 "head": {"sha": SHA, "ref": branch, "repo": {"full_name": REPO}},
                 "changed_files": len(files) if count is None else count, **pull}
@@ -186,44 +186,26 @@ class MergeTest(unittest.TestCase):
             self.assertFalse(self.merged(), options)
 
     def assert_notice(self, title, *words):
-        """댓글 하나에 결론과 다음 행동을 쓰고, 이후 커밋의 결과는 어디서 보는지 알린다. 댓글 본문을 반환한다."""
+        """댓글 하나에 결과와 이유, 기준 커밋을 쓰고 무엇을 하라고 안내하지 않는다. 댓글 본문을 반환한다."""
         self.assertEqual(1, len(self.comments))
         body = self.comments[0][1]
         self.assertEqual([merge.MARKER, f"## {title}"], [line for line in body.splitlines() if line][:2])
         for word in (f"기준 커밋 `{SHA[:7]}`", *words):
             self.assertIn(word, body)
-        self.assertTrue(any("새 커밋" in line and "AI 검증 댓글" in line for line in body.splitlines()), body)
+        self.assertNotRegex(body, GUIDANCE)
         return body
 
     def test_hands_protected_or_incomplete_changes_to_a_human(self):
         files = (API + "study/A.java", "build.gradle")
         for options, words in (({"files": files}, ["`build.gradle`"]), ({"count": 3001}, ["모두 확인하지 못"]),
-                               ({"files": files, "description": review.HUMAN}, ["AI 검증 댓글", "머지"])):
+                               ({"files": files, "description": review.HUMAN}, 
+                                ["AI 검증 댓글", "주요 변경", "수동 머지 대상 파일"])):
             with self.subTest(options):
                 self.assertEqual("사람 확인", self.execute(**options))
                 self.assertFalse(self.merged())
-                body = self.assert_notice("🟡 머지할 차례입니다", *words)
+                body = self.assert_notice("검증 통과 · 수동 머지 대상", *words)
                 self.assertEqual("description" not in options and "files" in options, "build.gradle" in body)
                 self.assertNotIn(files[0], body)
-
-    def test_description_changed_after_the_review_needs_a_human(self):
-        for body in (describe({"결정할 것": "보관 기간"}), describe({"결정할 것": "보관 기간"}, "\r\n"), describe({"결정할 것": None}),
-                     describe({"되돌리는 방법": "<!-- 안내 -->"}), "", None, HIDDEN[0], HIDDEN[2]):
-            for options in ({"body": body}, {"later": {"body": body}}):
-                with self.subTest(options):
-                    self.assertEqual("사람 확인", self.execute(**options))
-                    self.assertFalse(self.merged())
-                    self.assertEqual([], self.requests)
-                    self.assert_notice("🟡 머지할 차례입니다", "PR 설명이 바뀌")
-
-    def test_latest_description_without_a_decision_is_merged(self):
-        for body in (describe(newline="\r\n"), describe({"결정할 것": "- 없음."}), describe({"결정할 것": "<!-- 안내 -->\n없음"})):
-            with self.subTest(body):
-                self.assert_merged_quietly(self.execute(body=describe({"결정할 것": "보관 기간"}), later={"body": body}))
-
-    def test_decision_seen_by_the_review_is_not_reported_as_a_change(self):
-        self.execute(description=review.HUMAN, body=describe({"결정할 것": "보관 기간"}))
-        self.assertNotIn("바뀌", self.assert_notice("🟡 머지할 차례입니다", "AI 검증 댓글"))
 
     def test_replaces_previous_notices_with_a_new_comment(self):
         """새 댓글만 알림이 간다. 다른 사람과 다른 봇 기능의 댓글은 지우지 않는다."""
@@ -236,9 +218,15 @@ class MergeTest(unittest.TestCase):
         self.assertEqual([*others, existing(99, same)], self.left)
         self.assertEqual([(11, 1), (12, 1)], sorted(self.deleted), "새 댓글을 만들기 전에 지움")
 
+    def test_long_file_list_is_counted(self):
+        files = [f"config/{n:02}.xml" for n in range(65)]
+        self.execute(files=files)
+        body = self.assert_notice("검증 통과 · 수동 머지 대상")
+        self.assertEqual(50, sum(name in body for name in files))
+        self.assertRegex(body, r"(?<!\d)15개")
+
     def test_same_notice_for_the_same_commit_is_not_repeated(self):
-        for options in ({"files": ("build.gradle",)}, {"description": review.HUMAN}, {"count": 3001}, {"body": None},
-                        {"merge_fails": True}):
+        for options in ({"files": ("build.gradle",)}, {"description": review.HUMAN}, {"count": 3001}, {"merge_fails": True}):
             with self.subTest(options):
                 for old in ([], None):
                     with contextlib.suppress(RuntimeError):
@@ -257,7 +245,7 @@ class MergeTest(unittest.TestCase):
     def test_reports_a_refused_merge(self):
         with self.assertRaises(RuntimeError):
             self.execute(merge_fails=True)
-        self.assert_notice("🟠 자동 머지하지 못했습니다", "main", "충돌", "로그")
+        self.assert_notice("검증 통과 · 자동 머지 실패", "main", "충돌", "로그")
         self.assertEqual([], self.requests)
 
     def test_deletes_the_merged_branch_in_one_request(self):
