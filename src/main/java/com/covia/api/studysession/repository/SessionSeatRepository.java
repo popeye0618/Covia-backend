@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -28,6 +29,18 @@ public class SessionSeatRepository {
     }
 
     public record ConfirmedSeat(long sessionId, long userId, UUID reservationId, Long joinedAtMs) {}
+
+    public record RecordedConnection(boolean confirmed, Long joinedAtMs) {
+        public boolean confirmedAt(long time) {
+            return confirmed && Objects.equals(joinedAtMs, time);
+        }
+
+        public boolean blocksUpdate(long incomingMs, boolean fromList) {
+            // 보정이 1ms를 빼고 맡아 둔 접속은 목록에서 다시 확인해야 되살릴 수 있다.
+            long threshold = confirmed || fromList ? incomingMs : incomingMs - 1;
+            return joinedAtMs != null && joinedAtMs >= threshold;
+        }
+    }
 
     public List<ConfirmedSeat> findConfirmed() {
         return db.sql("""
@@ -137,30 +150,33 @@ public class SessionSeatRepository {
                 """).params(sessionId, userId, reservationId.toString(), joinedAtMs, joinedAtMs).update() == 1;
     }
 
-    public boolean isHeldForConnection(long sessionId, long userId, UUID reservationId, long joinedAtMs) {
-        return db.sql("""
-                select 1 from session_entry_seats
-                where session_id=? and user_id=? and reservation_id=? and expires_at is not null
-                  and connection_joined_at_ms=?
-                """).params(sessionId, userId, reservationId.toString(), joinedAtMs).query(Integer.class).optional().isPresent();
+    public Optional<RecordedConnection> findRecordedConnection(long sessionId, long userId, UUID reservationId) {
+        return findRecordedConnection(sessionId, userId, reservationId, false);
     }
 
-    public boolean confirm(long sessionId, long userId, UUID reservationId, long joinedAtMs) {
+    private Optional<RecordedConnection> findRecordedConnection(long sessionId, long userId, UUID reservationId,
+                                                               boolean forUpdate) {
+        return db.sql("""
+                select expires_at is null as confirmed, connection_joined_at_ms as joined_at_ms
+                from session_entry_seats where session_id=? and user_id=? and reservation_id=?
+                """ + (forUpdate ? " for update" : "")).params(sessionId, userId, reservationId.toString())
+                .query(RecordedConnection.class).optional();
+    }
+
+    public boolean confirm(long sessionId, long userId, UUID reservationId, long joinedAtMs, boolean fromList) {
+        var current = findRecordedConnection(sessionId, userId, reservationId, true).orElse(null);
+        if (current == null) {
+            return false;
+        }
+        if (current.blocksUpdate(joinedAtMs, fromList)) {
+            return current.confirmedAt(joinedAtMs);
+        }
         var joinedAtUtc = LocalDateTime.ofInstant(Instant.ofEpochMilli(joinedAtMs), ZoneOffset.UTC);
-        int confirmed = db.sql("""
+        return db.sql("""
                 update session_entry_seats set expires_at=null, connection_joined_at_ms=?
                 where session_id=? and user_id=? and reservation_id=?
                   and (expires_at is null or expires_at >= ?)
-                  and (connection_joined_at_ms is null or connection_joined_at_ms < ?)
-                """).params(joinedAtMs, sessionId, userId, reservationId.toString(), joinedAtUtc, joinedAtMs).update();
-        if (confirmed == 1) {
-            return true;
-        }
-        return db.sql("""
-                select 1 from session_entry_seats
-                where session_id=? and user_id=? and reservation_id=? and expires_at is null
-                  and connection_joined_at_ms=? for share
-                """).params(sessionId, userId, reservationId.toString(), joinedAtMs).query(Integer.class).optional().isPresent();
+                """).params(joinedAtMs, sessionId, userId, reservationId.toString(), joinedAtUtc).update() == 1;
     }
 
     public boolean clear(long sessionId) {

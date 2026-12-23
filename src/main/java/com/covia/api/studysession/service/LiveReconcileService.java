@@ -85,7 +85,7 @@ public class LiveReconcileService {
             if (result == JoinResult.CONFIRMED) {
                 log.info("화상 자리 확정: sessionId={}, userId={}", sessionId, connection.userId());
             } else if (result == JoinResult.DISCONNECT_REQUESTED) {
-                log.info("화상 참가자 내보내기 처리: sessionId={}, userId={}", sessionId, connection.userId());
+                log.info("입장 자격이 없는 화상 참가자 확인: sessionId={}, userId={}", sessionId, connection.userId());
             }
         } catch (RuntimeException failure) {
             log.warn("화상 참가자 보정 실패: sessionId={}, userId={}", sessionId, connection.userId(), failure);
