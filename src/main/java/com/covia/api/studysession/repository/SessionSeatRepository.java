@@ -4,7 +4,9 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -105,9 +107,10 @@ public class SessionSeatRepository {
         if (!lockSession(seat.sessionId())) {
             return false;
         }
-        // 빈 목록이 잘못된 응답이었다면 같은 접속도 다시 확정할 수 있도록 시각을 지운다.
+        // 잘못된 빈 목록이라면 같은 접속은 다시 확정하되, 더 오래된 접속은 막는다.
         return db.sql("""
-                update session_entry_seats set expires_at=utc_timestamp(6) + interval 2 minute, connection_joined_at_ms=null
+                update session_entry_seats
+                set expires_at=utc_timestamp(6) + interval 2 minute, connection_joined_at_ms=connection_joined_at_ms - 1
                 where session_id=? and user_id=? and reservation_id=? and expires_at is null
                   and connection_joined_at_ms <=> ?
                 """).params(seat.sessionId(), seat.userId(), seat.reservationId().toString(), seat.joinedAtMs()).update() == 1;
@@ -133,12 +136,13 @@ public class SessionSeatRepository {
     }
 
     public boolean confirm(long sessionId, long userId, UUID reservationId, long joinedAtMs) {
+        var joinedAtUtc = LocalDateTime.ofInstant(Instant.ofEpochMilli(joinedAtMs), ZoneOffset.UTC);
         int confirmed = db.sql("""
                 update session_entry_seats set expires_at=null, connection_joined_at_ms=?
                 where session_id=? and user_id=? and reservation_id=?
-                  and (expires_at is null or expires_at > utc_timestamp(6))
+                  and (expires_at is null or expires_at >= ?)
                   and (connection_joined_at_ms is null or connection_joined_at_ms < ?)
-                """).params(joinedAtMs, sessionId, userId, reservationId.toString(), joinedAtMs).update();
+                """).params(joinedAtMs, sessionId, userId, reservationId.toString(), joinedAtUtc, joinedAtMs).update();
         if (confirmed == 1) {
             return true;
         }
