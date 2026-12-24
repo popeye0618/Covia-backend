@@ -84,7 +84,12 @@ public class SessionSeatRepository {
     }
 
     public Optional<UUID> findReservation(long sessionId, long userId) {
-        return db.sql("select reservation_id from session_entry_seats where session_id=? and user_id=?")
+        return findReservation(sessionId, userId, false);
+    }
+
+    private Optional<UUID> findReservation(long sessionId, long userId, boolean forUpdate) {
+        return db.sql("select reservation_id from session_entry_seats where session_id=? and user_id=?"
+                        + (forUpdate ? " for update" : ""))
                 .params(sessionId, userId).query(String.class).optional().map(UUID::fromString);
     }
 
@@ -141,8 +146,13 @@ public class SessionSeatRepository {
                 """).params(seat.sessionId(), seat.userId(), seat.reservationId().toString(), seat.joinedAtMs()).update() == 1;
     }
 
-    public boolean releaseMember(long sessionId, long userId) {
-        return db.sql(RELEASE_MEMBER).params(sessionId, userId).update() == 1;
+    public Optional<UUID> releaseMember(long sessionId, long userId) {
+        // 회차 잠금을 기다리는 동안 바뀐 예약까지 읽어야 한다.
+        var reservation = findReservation(sessionId, userId, true);
+        if (reservation.isPresent()) {
+            db.sql(RELEASE_MEMBER).params(sessionId, userId).update();
+        }
+        return reservation;
     }
 
     public boolean release(long sessionId, long userId, UUID reservationId) {

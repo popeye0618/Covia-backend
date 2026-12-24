@@ -14,13 +14,9 @@ public class LiveDisconnectTasks {
 
     public record Task(long id, long sessionId, Long userId, UUID reservationId) {}
 
-    public void enqueueMember(long sessionId, long userId) {
-        enqueueMember(sessionId, userId, null);
-    }
-
     public void enqueueMember(long sessionId, long userId, UUID reservationId) {
-        db.sql("insert into live_disconnect_tasks(session_id, user_id) values (?, ?)")
-                .params(sessionId, userId).update();
+        db.sql("insert into live_disconnect_tasks(session_id, user_id, reservation_id) values (?, ?, ?)")
+                .params(sessionId, userId, reservationId == null ? null : reservationId.toString()).update();
     }
 
     public void enqueueRoom(long sessionId) {
@@ -29,10 +25,14 @@ public class LiveDisconnectTasks {
 
     public List<Task> findDue() {
         return db.sql("""
-                select id, session_id, user_id, null as reservation_id from live_disconnect_tasks
+                select id, session_id, user_id, reservation_id from live_disconnect_tasks
                 where next_attempt_at <= current_timestamp(6)
                 order by next_attempt_at, id limit 100
-                """).query(Task.class).list();
+                """).query((row, index) -> {
+                    var reservation = row.getString("reservation_id");
+                    return new Task(row.getLong("id"), row.getLong("session_id"), row.getObject("user_id", Long.class),
+                            reservation == null ? null : UUID.fromString(reservation));
+                }).list();
     }
 
     public void retryLater(long id) {
