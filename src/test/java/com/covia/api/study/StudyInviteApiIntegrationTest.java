@@ -39,6 +39,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -370,7 +371,8 @@ class StudyInviteApiIntegrationTest {
         jdbc.update("update users set status='ACTIVE' where id=?", first.id());
         join(first, code).andExpect(status().isOk());
         for (String state : List.of("LEFT", "REMOVED")) {
-            jdbc.update("update study_members set member_status=? where study_id=? and user_id=?", state, studyId, first.id());
+            jdbc.update("update study_members set member_status=?,left_at=? where study_id=? and user_id=?",
+                    state, LocalDateTime.now(), studyId, first.id());
             join(first, code).andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("INVITE_ERR-005"));
             read(first, "/api/studies/" + studyId + "/members").andExpect(status().isNotFound());
         }
