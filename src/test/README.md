@@ -163,19 +163,49 @@ V15 적용 후 모든 API 인스턴스가 진행 중 회차의 스터디 종료�
 
 파일 업로드에는 비공개 S3 버킷과 ClamAV의 clamd TCP 서비스가 필요하다. `STUDY_S3_BUCKET`, `AWS_REGION`, `STUDY_CLAM_HOST`, `STUDY_CLAM_PORT`를 설정한다. S3 호환 서버는 `STUDY_S3_ENDPOINT`도 설정한다. 백엔드의 AWS 자격 증명에 해당 버킷의 `study-materials/*` 객체 읽기·쓰기·삭제 권한을 준다. ClamAV의 스트림·파일 검사 한도는 20 MiB 이상으로 설정하고 서명 DB를 갱신한다. 버킷을 비공개로 유지하고 다운로드는 API를 통해 제공한다.
 
-회차와 첨부 경합, 강퇴된 회원의 같은 회차 재입장 차단은 [회차 통합 테스트](java/com/covia/api/studysession/StudySessionIntegrationTest.java)에서 검증한다. `COVIA_MIGRATION_TEST_URL`에 별도의 **빈 검증 DB**를 지정하면 V15 이관 시 기존 스터디·초대 보존과 V16 이관 시 기존 회차 보존도 검증한다. 실제 로그인·파일 검사·다운로드의 브라우저 인수 절차는 [웹 실행 안내](../../../frontend/README.md)에 있다.
+회차와 첨부 경합, 화상에서 강퇴된 회원의 같은 회차 재입장 차단은 [회차 통합 테스트](java/com/covia/api/studysession/StudySessionIntegrationTest.java)에서 검증한다. `COVIA_MIGRATION_TEST_URL`에 별도의 **빈 검증 DB**를 지정하면 V15 이관 시 기존 스터디·초대 보존과 V16 이관 시 기존 회차 보존도 검증한다. 실제 로그인·파일 검사·다운로드의 브라우저 인수 절차는 [웹 실행 안내](../../../frontend/README.md)에 있다.
 
-화상 입장 자리는 한 회차에 6개다. 서비스 테스트에서는 같은 기기의 재요청이 동일한 예약을 반환하고, 다른 기기는 현재 예약 ID로 전환을 확인해야 교체되는지 검증한다. 미확정 예약은 2분 후 재사용할 수 있다. 연결 확정·해제에는 해당 예약 ID를 사용한다. 교체된 기기의 늦은 확정·해제 요청은 새 자리에 영향을 주지 않는다. V17 이관 테스트에는 진행 중 회차와 기존 강퇴 기록을, V18 이관 테스트에는 예약·확정·빈 자리를 포함한다. 웹훅과 알림 유실 보정 테스트의 잠금 검사는 `performance_schema`의 `data_lock_waits`와 `threads`를 조회하므로 DB 계정에 그 권한이 필요하다.
+화상 입장 자리는 한 회차에 6개다. 서비스 테스트에서는 같은 기기의 재요청이 동일한 예약을 반환하고, 다른 기기는 현재 예약 ID로 전환을 확인해야 교체되는지 검증한다. 미확정 예약은 2분 후 재사용할 수 있다. 연결 확정·해제에는 해당 예약 ID를 사용한다. 교체된 기기의 늦은 확정·해제 요청은 새 자리에 영향을 주지 않는다. V17 이관 테스트에는 진행 중 회차와 기존 강퇴 기록을, V18 이관 테스트에는 예약·확정·빈 자리를 포함한다. 화상 강퇴·웹훅·알림 유실 보정 테스트의 잠금 검사는 `performance_schema`의 `data_lock_waits`와 `threads`를 조회하므로 DB 계정에 그 권한이 필요하다.
 
 화상 입장은 `POST /api/studies/{studyId}/sessions/{sessionId}/live/join`이다. 정상 응답은 `READY`(LiveKit 주소와 토큰) 또는 `SWITCH_REQUIRED`(현재 예약 ID)다. 기기를 바꾸려면 받은 예약 ID를 `confirmedReservationId`로 다시 보낸다. 같은 기기의 재요청은 기존 예약 ID를 돌려주므로, 화상에서 나간 뒤 다시 입장하려면 나가기 응답을 받은 다음에 요청한다. [서비스 테스트](java/com/covia/api/studysession/service/LiveJoinServiceTest.java)는 토큰의 서명·권한·만료를, [API 테스트](java/com/covia/api/studysession/LiveJoinApiIntegrationTest.java)는 응답과 거절, 예약 롤백을 LiveKit 서버 없이 검증한다. 실제 화상 연결은 이 테스트의 범위가 아니다. 직접 확인할 때는 `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`을 LiveKit 서버에 등록한 값으로 설정한다.
 
 LiveKit의 참가 알림은 `POST /api/livekit/webhook`으로 받는다. 로그인과 CSRF 대신 LiveKit의 서명을 확인한다. 접속하면 자격을 다시 확인해 자리를 확정하고, 자격이 없거나 예약이 바뀌었으면 내보낸다. 종료 사유가 `PARTICIPANT_REMOVED`, `ROOM_DELETED`, `ROOM_CLOSED`면 자리를 바로 비운다. 중복 접속과 직접 나가기를 포함한 그 밖의 종료는 자리를 2분 동안 맡아 둔다. 웹 클라이언트가 재연결할 때도 직접 나갈 때와 같은 사유를 보내기 때문이다. 늦게 처리된 옛 연결의 알림은 참가자의 `joinedAtMs`로 구분해 무시한다. LiveKit 1.14.1에서 확인했으며, 이 값을 보내지 않는 버전은 쓸 수 없다. [알림 처리 테스트](java/com/covia/api/studysession/service/LiveEventServiceTest.java), [LiveKit 요청 테스트](java/com/covia/api/studysession/service/LiveRoomClientTest.java), [웹훅 API 테스트](java/com/covia/api/studysession/LiveWebhookApiIntegrationTest.java)는 LiveKit 서버 없이 실행된다. 실제 서버로 확인할 때는 LiveKit 설정의 `webhook.urls`에 이 주소를, `webhook.api_key`에 `LIVEKIT_API_KEY`와 같은 값을 넣는다.
 
-스터디 나가기·강퇴, 회원 탈퇴, 화상 입장(기존 예약을 그대로 돌려줄 때는 제외), 화상 나가기(`POST /api/studies/{studyId}/sessions/{sessionId}/live/leave`, 본문은 `reservationId`), 회차 종료는 DB에서 자리를 바꾸면서 `live_disconnect_tasks`에 끊기 작업을 남긴다. 1초 간격의 예약 실행이 이 작업을 LiveKit에 요청하고, 실패하면 10초 뒤 다시 시도한다. 참가자 identity는 예약마다 다르다(`member-{회원 ID}-{예약 ID}`). 작업은 그 회원의 연결 중 현재 자리의 예약이 아닌 것만 끊으므로, 기기를 바꾸거나 나갔다가 바로 다시 들어온 새 연결은 유지된다. 첫 입장에도 작업을 남기는 것은, 참가 알림을 놓쳐 예약만 만료된 옛 연결이 남아 있을 수 있기 때문이다. LiveKit 설정이 비어 있으면 작업을 처리하지 않으며, 비운 자리가 없는 나가기·강퇴·탈퇴는 작업도 남기지 않는다. 테스트를 실행하면 셸의 `LIVEKIT_*` 값은 무시한다. [작업 처리 테스트](java/com/covia/api/studysession/service/LiveDisconnectServiceTest.java)와 [통합 테스트](java/com/covia/api/studysession/LiveDisconnectIntegrationTest.java)는 LiveKit 서버 없이 실행된다. 통합 테스트는 예약 실행을 멈추고 작업을 직접 처리한다.
+스터디 나가기·스터디원 강퇴, 회원 탈퇴, 화상 참가자 강퇴는 진행 중인 회차에서 자리를 비웠거나 LiveKit이 설정돼 있으면 `live_disconnect_tasks`에 끊기 작업을 남긴다. 자리가 없어도 참가 알림을 놓친 연결이 남아 있을 수 있기 때문이다. 화상 입장(기존 예약을 그대로 돌려줄 때는 제외), 화상 나가기(`POST /api/studies/{studyId}/sessions/{sessionId}/live/leave`, 본문은 `reservationId`), 회차 종료도 DB에서 자리를 바꿀 때 끊기 작업을 남긴다.
+
+LiveKit이 설정돼 있으면 1초 간격의 예약 실행이 이 작업을 LiveKit에 요청하고, 실패하면 10초 뒤 다시 시도한다. 참가자 identity는 예약마다 다르다(`member-{회원 ID}-{예약 ID}`). 회원별 작업은 현재 자리의 예약과 다른 연결만 끊으므로, 기기를 바꾸거나 나갔다가 바로 다시 들어온 새 연결은 유지된다. 첫 입장에도 작업을 남기는 것은, 참가 알림을 놓쳐 예약만 만료된 옛 연결이 남아 있을 수 있기 때문이다. 테스트를 실행하면 셸의 `LIVEKIT_*` 값은 무시한다. [작업 처리 테스트](java/com/covia/api/studysession/service/LiveDisconnectServiceTest.java)와 [통합 테스트](java/com/covia/api/studysession/LiveDisconnectIntegrationTest.java)는 LiveKit 서버 없이 실행된다. 통합 테스트는 예약 실행을 멈추고 작업을 직접 처리한다.
 
 LiveKit의 알림을 놓칠 수 있으므로 30초마다 LiveKit의 실제 참가자와 DB의 자리를 비교한다. 알림이 오지 않은 접속은 참가 알림을 받은 것과 같은 규칙으로 자리를 확정하거나 내보낸다. 예약이 만료된 뒤에 처리해도 만료 전에 접속했고 예약이 자리에 남아 있으면 확정한다. 자리는 확정됐는데 참가자가 없으면 2분 동안 맡아 두고, 그 안에 같은 접속이 목록에 다시 보이면 되돌린다. 맡아 둔 자리에서 이미 끝났거나 목록에 없던 접속은 참가 알림이 늦게 와도 확정하거나 내보내지 않고 다음 비교에 맡긴다. 종료 알림을 처리한 접속은 목록에 남아 있어도 내보내지 않는다. 그 순간 같은 예약으로 다시 접속한 연결이 끊길 수 있기 때문이다. 끝난 회차의 방은 삭제하고, DB에 없는 회차의 방은 건드리지 않는다. 방 목록 조회가 실패하면 이번 비교를 모두 멈추고, 한 회차의 참가자 조회가 실패하면 그 회차만 건너뛴다. 참가자를 자기 DB와 비교하므로 LiveKit은 환경마다 따로 써야 한다. [통합 테스트](java/com/covia/api/studysession/LiveReconcileIntegrationTest.java)는 LiveKit 서버 없이 실행된다. 화상 통합 테스트의 계정·스터디·회차는 [LiveFixture](java/com/covia/api/studysession/LiveFixture.java)로 준비한다.
 
 2026-11-23에 격리된 MySQL 8과 Redis에서 기본 테스트 254건, Redis 통합 테스트 23건이 실패·생략 없이 통과했다. 최종 JAR와 웹 빌드를 연결한 Chrome 인수 테스트에서는 두 계정의 동시 편집, 발표 순서 변경, 준비 체크, SeaweedFS S3·ClamAV를 통한 첨부, 회차·스터디 종료와 탈퇴 직후 다운로드 차단을 확인했다.
+
+### 화상 참가자 강퇴
+
+스터디장은 진행 중인 회차에서 운영자와 일반 스터디원을 내보낼 수 있다. 장이 `PATCH /api/studies/{studyId}/permissions`에 `{"permissions":{"REMOVE_VIDEO_PARTICIPANT":"LEADER_AND_OPERATORS"}}`를 보내면 운영자도 일반 스터디원을 내보낼 수 있다. 스터디원 강퇴 권한(`REMOVE_STUDY_MEMBER`)과는 따로 설정한다.
+
+1. 멤버 목록의 `userId`로 `DELETE /api/studies/{studyId}/sessions/{sessionId}/live/participants/{userId}`를 요청한다. 정회원 로그인 쿠키와 `X-CSRF-TOKEN`을 보내고 본문은 비운다. 대상이 접속 중이 아니어도 응답은 200이고 `data`는 없다. LiveKit identity나 예약 ID를 보내면 `400 / COM_ERR-001`이다.
+2. 다른 회원이 빈 자리에 바로 입장할 수 있는지, 예약 실행이 대상의 연결만 끊는지 확인한다. 같은 대상을 다시 강퇴해도 200이고 `session_entry_bans`에는 최초 `banned_at`으로 한 건만 남는다. 화상 강퇴는 취소할 수 없다.
+3. 대상의 기존 세션으로 같은 회차에 다시 입장을 요청한다. 기기를 바꾸거나 녹화 동의와 `confirmedReservationId`를 보내도 `403 / SES_ERR-015`다. 강퇴 전에 받은 토큰으로 접속해도 자리가 확정되지 않는다.
+4. 대상은 스터디와 회차 상세를 계속 볼 수 있고 종료 뒤 질문·답변을 쓰거나 다음 회차에 입장할 수 있다. 역할이 바뀌거나 스터디를 나갔다가 새 초대로 돌아와도 강퇴된 회차의 화상에는 들어갈 수 없다.
+
+유효한 CSRF 토큰을 보낸 미인증 요청은 401, 게스트와 CSRF 검증 실패는 403이다. 강퇴 요청은 아래 순서로 검사한다. 권한이 없으면 대상과 회차의 상태에 관계없이 `403 / SES_ERR-002`다.
+
+| 거절 사유 | 응답 |
+| --- | --- |
+| 스터디가 없거나 삭제됨, 요청자가 활성 멤버가 아님 | `404 / STUDY_ERR-001` |
+| 종료된 스터디 | `409 / STUDY_ERR-008` |
+| 요청자에게 화상 강퇴 권한이 없음 | `403 / SES_ERR-002` |
+| 대상이 해당 스터디의 활성 정회원이 아님 | `404 / STUDY_ERR-006` |
+| 대상이 현재 스터디장임(본인 포함) | `409 / STUDY_ERR-013` |
+| 운영자가 자신이나 다른 운영자를 강퇴하려 함 | `403 / SES_ERR-002` |
+| 회차가 없거나 다른 스터디의 회차임 | `404 / SES_ERR-001` |
+| 준비 중이거나 종료된 회차 | `409 / SES_ERR-003` |
+
+[화상 강퇴 통합 테스트](java/com/covia/api/studysession/LiveParticipantRemovalIntegrationTest.java)는 위의 테스트 전용 DB·Redis 환경에서 LiveKit 서버 없이 실행한다. 끊기 작업 저장 실패 시 전체 롤백과 입장·회차 종료·역할 변경·탈퇴가 강퇴와 겹치는 경우도 검증한다.
+
+```sh
+./gradlew test --tests '*LiveParticipantRemovalIntegrationTest'
+```
 
 ## 스터디 초대·참여와 멤버 목록
 
@@ -183,7 +213,7 @@ LiveKit의 알림을 놓칠 수 있으므로 30초마다 LiveKit의 실제 참�
 현재 계정과 대상 스터디의 멤버십이 모두 활성 상태인 회원만 조회할 수 있다. 응답의 `data`는
 `memberId`, `userId`, `displayName`, `role`, `joinedAt`을 가진 배열이며 이메일·인증 정보는 포함하지 않는다.
 활성 계정·활성 멤버십만 스터디장 → 운영자 → 스터디원 순으로 표시하고, 같은 역할에서는 참여 시각·멤버 ID 순으로 정렬한다.
-스터디장은 `studies.leader_user_id`로 판정한다. 비로그인은 401, 비멤버·비활성 계정·탈퇴/강퇴 멤버·삭제되었거나 없는 스터디는 404다.
+스터디장은 `studies.leader_user_id`로 판정한다. 비로그인은 401, 비멤버·비활성 계정·삭제되었거나 없는 스터디는 404다. 스터디를 나갔거나 스터디에서 강퇴된 회원은 404를 받지만 화상에서만 강퇴된 회원은 목록을 볼 수 있다.
 
 초대·참여 요청은 다음과 같다. POST 요청에는 CSRF 토큰을 함께 보낸다.
 
