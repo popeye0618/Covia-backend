@@ -11,7 +11,6 @@ import com.covia.api.studysession.dto.SessionCreateIn;
 import com.covia.api.studysession.dto.SessionPlanUpdateIn;
 import com.covia.api.studysession.dto.SessionSeatDecision;
 import com.covia.api.studysession.enums.RecordingMode;
-import com.covia.api.studysession.repository.LiveDisconnectTasks;
 import com.covia.api.studysession.service.SessionLiveEntryService;
 import com.covia.api.studysession.service.SessionService;
 import com.covia.api.user.api.UserRegistration;
@@ -38,7 +37,6 @@ final class LiveFixture {
     private final UserRegistration registration;
     private final StudyInviteService invites;
     private final WithdrawalTemplate withdrawal;
-    private final LiveDisconnectTasks tasks;
     private final StringRedisTemplate redis;
     private final String inviteNamespace;
     private final List<Long> accounts = new ArrayList<>();
@@ -60,7 +58,6 @@ final class LiveFixture {
         registration = beans.getBean(UserRegistration.class);
         invites = beans.getBean(StudyInviteService.class);
         withdrawal = beans.getBean(WithdrawalTemplate.class);
-        tasks = beans.getBean(LiveDisconnectTasks.class);
         redis = beans.getBean(StringRedisTemplate.class);
         inviteNamespace = beans.getBean(Environment.class).getRequiredProperty("app.study-invite.namespace");
         leader = register();
@@ -179,8 +176,12 @@ final class LiveFixture {
 
     /** 남긴 순서대로, 끊기 작업의 대상 회원과 자리에서 빠진 예약. */
     List<Disconnect> disconnectsOf(long session) {
-        return tasks.findDue().stream().filter(task -> task.sessionId() == session)
-                .map(task -> new Disconnect(task.userId(), task.reservationId())).toList();
+        return db.query("select user_id, reservation_id from live_disconnect_tasks where session_id=? order by id",
+                (row, index) -> {
+                    var reservation = row.getString("reservation_id");
+                    return new Disconnect(row.getObject("user_id", Long.class),
+                            reservation == null ? null : UUID.fromString(reservation));
+                }, session);
     }
 
     /** 준비하며 입장할 때 생긴 작업을 지워, 확인하려는 동작이 남긴 작업만 보이게 한다. */
