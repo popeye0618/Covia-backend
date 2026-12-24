@@ -177,7 +177,7 @@ class StudyMemberRemovalIntegrationTest {
         switch (state) {
             case "참여한 적 없음" -> caller = register("외부인");
             case "LEFT", "REMOVED" -> setMembership(operator, state);
-            case "정지된 계정" -> jdbc.update("update users set status='SUSPENDED' where id=?", operator.id());
+            case "정지된 계정" -> setAccount(operator, "SUSPENDED");
             case "삭제된 스터디" -> jdbc.update("update studies set deleted_at=now() where id=?", studyId);
             default -> study = UNKNOWN;
         }
@@ -198,7 +198,7 @@ class StudyMemberRemovalIntegrationTest {
             case "참여한 적 없음" -> target = register("외부인").id();
             case "LEFT", "REMOVED" -> setMembership(member, state);
             case "다른 스터디 멤버" -> target = join(createStudy(leader), register("다른 스터디원"), "MEMBER").id();
-            case "탈퇴한 계정" -> jdbc.update("update users set status='WITHDRAWN' where id=?", member.id());
+            case "탈퇴한 계정" -> setAccount(member, "WITHDRAWN");
             default -> target = UNKNOWN;
         }
         var before = memberships();
@@ -250,14 +250,17 @@ class StudyMemberRemovalIntegrationTest {
         }
     }
 
+    /** 강퇴 시각이 같으면 나중에 생긴 멤버십이 먼저다. 정지된 계정은 보이고 탈퇴한 계정은 보이지 않는다. */
     @Test
     void listShowsOnlyThisStudysRemovedAccountsFromTheMostRecent() throws Exception {
         var first = removedAt(studyId, "먼저 가입", "2026-03-02T10:20:30.123456");
         var second = removedAt(studyId, "다음 가입", "2026-03-03T10:20:30");
         var third = removedAt(studyId, "나중 가입", "2026-03-01T10:20:30");
+        var suspended = removedAt(studyId, "같은 시각에 강퇴된 정지 계정", "2026-03-02T10:20:30.123456");
+        setAccount(suspended, "SUSPENDED");
         removedAt(createStudy(leader), "다른 스터디에서 강퇴", "2026-03-04T10:20:30");
         var withdrawn = removedAt(studyId, "강퇴 뒤 탈퇴", "2026-03-04T10:20:30");
-        jdbc.update("update users set status='WITHDRAWN' where id=?", withdrawn.id());
+        setAccount(withdrawn, "WITHDRAWN");
         setMembership(member, "LEFT");
         addRemovedGuest();
 
@@ -267,6 +270,7 @@ class StudyMemberRemovalIntegrationTest {
                         row -> LocalDateTime.parse(row.get("removedAt").asString()))
                 .containsExactly(
                         tuple(second.id(), "다음 가입", LocalDateTime.parse("2026-03-03T10:20:30")),
+                        tuple(suspended.id(), "같은 시각에 강퇴된 정지 계정", LocalDateTime.parse("2026-03-02T10:20:30.123456")),
                         tuple(first.id(), "먼저 가입", LocalDateTime.parse("2026-03-02T10:20:30.123456")),
                         tuple(third.id(), "나중 가입", LocalDateTime.parse("2026-03-01T10:20:30")));
         assertThat(data).allSatisfy(row ->
@@ -389,16 +393,22 @@ class StudyMemberRemovalIntegrationTest {
         expect(use(InvitePath.EMAIL_TOKEN, member, token), expected);
     }
 
+    /** 강퇴 목록과 같은 기준이다. 정지된 계정은 해제할 수 있고, 강퇴 뒤 탈퇴한 계정은 해제할 수 없다. */
     @Test
     void onlyMembersOnTheRemovedListCanBeReleased() throws Exception {
         studies.leave(member.id(), studyId);
+        var withdrawn = removedAt(studyId, "강퇴 뒤 탈퇴", "2026-03-01T10:20:30");
+        setAccount(withdrawn, "WITHDRAWN");
+        var suspended = removedAt(studyId, "정지된 계정", "2026-03-01T10:20:30");
+        setAccount(suspended, "SUSPENDED");
         var before = memberships();
 
-        for (long target : List.of(operator.id(), member.id(), register("외부인").id(), UNKNOWN)) {
+        for (long target : List.of(operator.id(), member.id(), withdrawn.id(), register("외부인").id(), UNKNOWN)) {
             expect(release(leader, target), Outcome.NOT_REMOVED);
         }
-
         assertThat(memberships()).isEqualTo(before);
+
+        assertChange(releaseRequest(studyId, suspended.id()), leader, suspended, Outcome.OK, "LEFT");
     }
 
     /** 새 행을 만들지 않고 나간 기록을 일반 스터디원으로 되살린다. */
@@ -561,6 +571,10 @@ class StudyMemberRemovalIntegrationTest {
     private void setMembership(Account account, String state) {
         jdbc.update("update study_members set member_status=?,left_at='2026-02-01' where study_id=? and user_id=?",
                 state, studyId, account.id());
+    }
+
+    private void setAccount(Account account, String state) {
+        jdbc.update("update users set status=? where id=?", state, account.id());
     }
 
     private Account removedAt(long study, String name, String removedAt) {
