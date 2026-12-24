@@ -89,6 +89,8 @@ class StudyMemberRemovalIntegrationTest {
         DENIED(403, "STUDY_ERR-012"),
         TARGET_IS_LEADER(409, "STUDY_ERR-013"),
         NOT_REMOVED(404, "STUDY_ERR-014"),
+        INVALID_INVITE(404, "INVITE_ERR-001"),
+        OTHER_RECIPIENT(403, "INVITE_ERR-003"),
         REJOIN_BLOCKED(409, "INVITE_ERR-005"),
         RECIPIENT_REMOVED(409, "INVITE_ERR-008");
 
@@ -416,6 +418,39 @@ class StudyMemberRemovalIntegrationTest {
                 """, microsecondsAfterLeaving, studyId, member.id());
 
         expect(use(InvitePath.EMAIL_TOKEN, member, token), expected);
+    }
+
+    /** 나간 뒤에 발급된 초대라도 처음 참여하는 회원과 똑같이 검사한다. */
+    @ParameterizedTest
+    @CsvSource({"만료, INVALID_INVITE", "취소, INVALID_INVITE", "이전 스터디장의 초대, INVALID_INVITE",
+            "종료된 스터디, INVALID_INVITE", "다른 회원의 초대, OTHER_RECIPIENT"})
+    void formerMemberCannotReturnWithAnUnusableInvitation(String reason, Outcome expected) throws Exception {
+        studies.leave(member.id(), studyId);
+        String token = sendInvite(reason.equals("다른 회원의 초대") ? register("다른 회원") : member);
+        String code = issueCode();
+        boolean blocksSharedCode = false;
+        switch (reason) {
+            case "만료" -> jdbc.update("update study_invites set expires_at='2000-01-01' where study_id=?", studyId);
+            case "취소" -> jdbc.update("update study_invites set revoked_at=now() where study_id=?", studyId);
+            case "이전 스터디장의 초대" -> {
+                studies.transferLeadership(leader.id(), studyId, operator.id(), 0);
+                blocksSharedCode = true;
+            }
+            case "종료된 스터디" -> {
+                close();
+                blocksSharedCode = true;
+            }
+            default -> { }
+        }
+        var before = memberships();
+
+        expect(use(InvitePath.EMAIL_TOKEN, member, token), expected);
+        expect(use(InvitePath.RECEIVED_LIST, member, token), expected);
+        if (blocksSharedCode) {
+            expect(use(InvitePath.SHARED_CODE, member, code), expected);
+        }
+
+        assertThat(memberships()).isEqualTo(before);
     }
 
     /** 강퇴 목록과 같은 기준이다. 정지·휴면 계정은 해제할 수 있고, 강퇴 뒤 탈퇴한 계정은 해제할 수 없다. */

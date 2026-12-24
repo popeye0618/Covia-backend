@@ -12,8 +12,14 @@ import com.covia.api.study.enums.StudyRole;
 import com.covia.api.study.error.StudyErrorCode;
 import com.covia.api.study.service.StudyInviteService;
 import com.covia.api.study.service.StudyService;
+import com.covia.api.studysession.dto.AnswerUpdateIn;
+import com.covia.api.studysession.dto.CommonTaskCheckIn;
+import com.covia.api.studysession.dto.CommonTaskCreateIn;
 import com.covia.api.studysession.dto.DiscussionTextIn;
 import com.covia.api.studysession.dto.PersonalTaskCreateIn;
+import com.covia.api.studysession.dto.PersonalTaskUpdateIn;
+import com.covia.api.studysession.dto.QuestionUpdateIn;
+import com.covia.api.studysession.enums.QuestionState;
 import com.covia.api.studysession.repository.LiveDisconnectTasks;
 import com.covia.api.studysession.service.DiscussionService;
 import com.covia.api.studysession.service.PreparationService;
@@ -86,6 +92,7 @@ class StudyMemberRemovalSessionIntegrationTest {
     private long operator;
     private long study;
     private long session;
+    private StudyInviteCodeIn invitation;
 
     /** 대상이 스스로 스터디를 떠나는 방법. */
     private enum Exit { LEAVE, WITHDRAW }
@@ -111,6 +118,9 @@ class StudyMemberRemovalSessionIntegrationTest {
 
     @AfterEach
     void clean() {
+        if (invitation != null) {
+            redis.delete(inviteNamespace + ":code:" + invitation.code());
+        }
         fixture.clean();
     }
 
@@ -178,20 +188,52 @@ class StudyMemberRemovalSessionIntegrationTest {
         }
     }
 
+    /** 강퇴해도 쓴 것이 그대로 남고, 해제된 뒤 새 초대로 돌아오면 이어서 고칠 수 있다. */
     @Test
-    void preparationQuestionsAndAnswersOfTheRemovedMemberRemain() throws Exception {
+    void preparationQuestionsAndAnswersOfTheRemovedMemberRemainTheirsAfterRejoining() throws Exception {
         long preparing = fixture.createSession(study);
+        preparation.addCommon(leader, study, preparing, new CommonTaskCreateIn("공통 준비", null));
+        long common = sessions.detail(leader, study, preparing).commonTasks().getFirst().id();
+        preparation.check(member, study, preparing, common, new CommonTaskCheckIn(true, 0L));
         preparation.addPersonal(member, study, preparing, new PersonalTaskCreateIn(null, "개인 준비"));
         discussion.ask(member, study, preparing, new DiscussionTextIn("질문"));
         long question = sessions.detail(leader, study, preparing).questions().getFirst().id();
         discussion.answer(member, study, preparing, question, new DiscussionTextIn("답변"));
         var before = sessions.detail(leader, study, preparing);
+        assertThat(before.commonTasks().getFirst().checkedBy()).containsExactly(member);
         assertThat(before.personalTasks()).hasSize(1);
         assertThat(before.questions().getFirst().answers()).hasSize(1);
 
         remove(leader).andExpect(status().isOk());
 
         assertThat(sessions.detail(leader, study, preparing)).isEqualTo(before);
+
+        studies.releaseRemovedMember(leader, study, member);
+        issueCode();
+        invites.join(member, invitation);
+        preparation.editPersonal(member, study, preparing, before.personalTasks().getFirst().id(),
+                new PersonalTaskUpdateIn(0L, "고친 준비"));
+        discussion.update(member, study, preparing, question,
+                new QuestionUpdateIn(0L, "고친 질문", QuestionState.RESOLVED, "정리"));
+        discussion.editAnswer(member, study, preparing, question, before.questions().getFirst().answers().getFirst().id(),
+                new AnswerUpdateIn(0L, "고친 답변"));
+
+        var edited = sessions.detail(leader, study, preparing);
+        assertThat(edited.commonTasks()).isEqualTo(before.commonTasks());
+        assertThat(edited.personalTasks()).singleElement().satisfies(task -> {
+            assertThat(task.ownerId()).isEqualTo(member);
+            assertThat(task.content()).isEqualTo("고친 준비");
+        });
+        assertThat(edited.questions()).singleElement().satisfies(saved -> {
+            assertThat(saved.authorId()).isEqualTo(member);
+            assertThat(saved.content()).isEqualTo("고친 질문");
+            assertThat(saved.state()).isEqualTo(QuestionState.RESOLVED);
+            assertThat(saved.summary()).isEqualTo("정리");
+            assertThat(saved.answers()).singleElement().satisfies(answer -> {
+                assertThat(answer.authorId()).isEqualTo(member);
+                assertThat(answer.content()).isEqualTo("고친 답변");
+            });
+        });
     }
 
     @Test
@@ -240,25 +282,21 @@ class StudyMemberRemovalSessionIntegrationTest {
         assertThat(seatedIn(session)).isEmpty();
     }
 
-    @Test
-    void appointmentQueuedBehindRemovalFindsNoActiveMember() throws Exception {
-        overlap(() -> remove(leader).andExpect(status().isOk()), () -> assertStudyError(
-                () -> studies.updateMemberRole(leader, study, member, StudyRole.OPERATOR), StudyErrorCode.ACTIVE_MEMBER_NOT_FOUND));
+    @ParameterizedTest
+    @EnumSource(value = StudyRole.class, names = {"OPERATOR", "LEADER"})
+    void promotionQueuedBehindRemovalFindsNoActiveMember(StudyRole promoted) throws Exception {
+        overlap(() -> remove(leader).andExpect(status().isOk()),
+                () -> assertStudyError(() -> promote(promoted), StudyErrorCode.ACTIVE_MEMBER_NOT_FOUND));
 
         assertThat(membership()).containsEntry("member_status", "REMOVED").containsEntry("member_role", "MEMBER");
+        assertThat(studies.detail(leader, study).myRole()).isEqualTo(StudyRole.LEADER);
     }
 
     /** 운영자가 스터디원의 강퇴를 요청한 사이 대상이 운영자나 스터디장이 되었다. */
     @ParameterizedTest
     @CsvSource({"OPERATOR, 403, STUDY_ERR-012", "LEADER, 409, STUDY_ERR-013"})
     void removalQueuedBehindAPromotionChecksTheNewRole(StudyRole promoted, int status, String code) throws Exception {
-        overlap(() -> {
-            if (promoted == StudyRole.LEADER) {
-                studies.transferLeadership(leader, study, member, 0);
-            } else {
-                studies.updateMemberRole(leader, study, member, promoted);
-            }
-        }, () -> rejects(remove(operator), status, code));
+        overlap(() -> promote(promoted), () -> rejects(remove(operator), status, code));
 
         assertThat(studies.detail(member, study).myRole()).isEqualTo(promoted);
     }
@@ -268,12 +306,9 @@ class StudyMemberRemovalSessionIntegrationTest {
     void simultaneousRejoinsWithTheSameInvitationReviveOneMembership() throws Exception {
         studies.leave(member, study);
         var left = membership();
-        var invitation = new StudyInviteCodeIn(invites.createCode(leader, study).code());
-        try {
-            overlap(() -> invites.join(member, invitation), () -> invites.join(member, invitation));
-        } finally {
-            redis.delete(inviteNamespace + ":code:" + invitation.code());
-        }
+        issueCode();
+
+        overlap(() -> invites.join(member, invitation), () -> invites.join(member, invitation));
 
         assertThat(membership()).containsEntry("id", left.get("id")).containsEntry("member_status", "ACTIVE");
     }
@@ -330,6 +365,18 @@ class StudyMemberRemovalSessionIntegrationTest {
 
     private void lock(String table, long id, String option) {
         db.queryForObject("select id from " + table + " where id=? for update" + option, Long.class, id);
+    }
+
+    private void issueCode() {
+        invitation = new StudyInviteCodeIn(invites.createCode(leader, study).code());
+    }
+
+    private void promote(StudyRole role) {
+        if (role == StudyRole.LEADER) {
+            studies.transferLeadership(leader, study, member, 0);
+        } else {
+            studies.updateMemberRole(leader, study, member, role);
+        }
     }
 
     private void exit(Exit exit) {
