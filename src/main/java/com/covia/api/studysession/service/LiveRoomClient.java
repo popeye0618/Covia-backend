@@ -14,6 +14,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -96,7 +97,9 @@ public class LiveRoomClient {
     }
 
     public void remove(long sessionId, Connection connection) {
-        execute(requireClient().removeParticipant(LiveKitNames.roomName(sessionId), connection.identity()));
+        // LiveKit은 60초 넘게 차이 나는 값을 거절하므로 양쪽 시계가 앞뒤로 30초까지 어긋나도 되도록 한다.
+        long revokeTokenTs = Instant.now().plusSeconds(30).getEpochSecond();
+        execute(requireClient().removeParticipant(LiveKitNames.roomName(sessionId), connection.identity(), revokeTokenTs));
     }
 
     public void disconnect(long sessionId, Connection connection, String participantSid) {
