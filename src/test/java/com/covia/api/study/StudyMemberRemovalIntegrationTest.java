@@ -337,6 +337,7 @@ class StudyMemberRemovalIntegrationTest {
         assertThat(memberships()).isEqualTo(memberships);
     }
 
+    /** 참여 중에 초대를 다시 쓰면 역할과 가입 시각이 그대로고, 나간 뒤에는 새 초대로만 일반 스터디원이 된다. */
     @ParameterizedTest
     @EnumSource
     void formerOperatorReturnsAsAMemberOnlyWithAnInvitationIssuedAfterLeaving(InvitePath path) throws Exception {
@@ -344,14 +345,19 @@ class StudyMemberRemovalIntegrationTest {
         String old = issue(path, target);
         expect(use(path, target, old), Outcome.OK);
         studies.updateMemberRole(leader.id(), studyId, target.id(), StudyRole.OPERATOR);
+        var participating = membership(target);
+        expect(use(path, target, old), Outcome.OK).andExpect(jsonPath("$.data.myRole").value("OPERATOR"));
+        assertThat(membership(target)).isEqualTo(participating);
+
         studies.leave(target.id(), studyId);
         var left = membership(target);
 
         expect(use(path, target, old), Outcome.REJOIN_BLOCKED);
         assertThat(membership(target)).isEqualTo(left);
 
-        String fresh = issue(path, target);
-        assertRejoins(target, left, path, fresh);
+        String emailToken = sendInvite(target);
+        String fresh = path == InvitePath.SHARED_CODE ? issueCode() : emailToken;
+        assertRejoins(target, left, path, fresh, emailToken);
 
         studies.leave(target.id(), studyId);
         expect(use(path, target, fresh), Outcome.REJOIN_BLOCKED);
@@ -375,7 +381,8 @@ class StudyMemberRemovalIntegrationTest {
         assertThat(studies.list(operator.id())).as("해제만으로 다시 참여하지 않는다").isEmpty();
         expect(use(InvitePath.SHARED_CODE, operator, issuedWhileRemoved), Outcome.REJOIN_BLOCKED);
         assertThat(membership(operator)).isEqualTo(released);
-        assertRejoins(operator, released, InvitePath.EMAIL_TOKEN, sendInvite(operator));
+        String emailToken = sendInvite(operator);
+        assertRejoins(operator, released, InvitePath.EMAIL_TOKEN, emailToken, emailToken);
     }
 
     /** 초대의 발급 시각은 UTC, 나간 시각은 서울 시각으로 저장된다. 나간 시각이 없는 옛 기록은 막지 않는다. */
@@ -411,9 +418,14 @@ class StudyMemberRemovalIntegrationTest {
         assertChange(releaseRequest(studyId, suspended.id()), leader, suspended, Outcome.OK, "LEFT");
     }
 
-    /** 새 행을 만들지 않고 나간 기록을 일반 스터디원으로 되살린다. */
-    private void assertRejoins(Account account, Map<String, Object> left, InvitePath path, String invitation) throws Exception {
+    /** 새 행을 만들지 않고 나간 기록을 일반 스터디원으로 되살리며, 어느 경로로 참여하든 받은 이메일 초대를 수락 처리한다. */
+    private void assertRejoins(Account account, Map<String, Object> left, InvitePath path, String invitation,
+                               String emailToken) throws Exception {
         assertThat(left).containsEntry("member_status", "LEFT");
+        long emailInviteId = inviteId(emailToken);
+        for (var pending : List.of(sentInvites(), receivedInvites(account))) {
+            assertThat(pending).extracting(row -> row.get("id").asLong()).containsExactly(emailInviteId);
+        }
         var requestedAt = LocalDateTime.now();
 
         expect(use(path, account, invitation), Outcome.OK).andExpect(jsonPath("$.data.myRole").value("MEMBER"));
@@ -424,6 +436,11 @@ class StudyMemberRemovalIntegrationTest {
         expected.putAll(Map.of("member_status", "ACTIVE", "member_role", "MEMBER", "joined_at", rejoined.get("joined_at")));
         expected.put("left_at", null);
         assertThat(rejoined).isEqualTo(expected);
+        var accepted = jdbc.queryForMap("select used_at,used_by_user_id from study_invites where id=?", emailInviteId);
+        assertThat(accepted.get("used_at")).isNotNull();
+        assertThat(accepted.get("used_by_user_id")).isEqualTo(account.id());
+        assertThat(sentInvites()).isEmpty();
+        assertThat(receivedInvites(account)).isEmpty();
     }
 
     private void assertRemoval(Account caller, Account target, Outcome expected) throws Exception {
@@ -538,10 +555,20 @@ class StudyMemberRemovalIntegrationTest {
         return switch (path) {
             case SHARED_CODE -> write(account, "/api/study-invites/join", Map.of("code", invitation));
             case EMAIL_TOKEN -> write(account, "/api/study-invites/email/accept", Map.of("token", invitation));
-            case RECEIVED_LIST -> write(account, "/api/study-invites/" + jdbc.queryForObject(
-                    "select id from study_invites where token_hash=?", Long.class, InviteTokenGenerator.hash(invitation))
-                    + "/accept", Map.of());
+            case RECEIVED_LIST -> write(account, "/api/study-invites/" + inviteId(invitation) + "/accept", Map.of());
         };
+    }
+
+    private long inviteId(String token) {
+        return jdbc.queryForObject("select id from study_invites where token_hash=?", Long.class, InviteTokenGenerator.hash(token));
+    }
+
+    private List<JsonNode> sentInvites() throws Exception {
+        return data(perform(leader, get("/api/studies/{id}/invites", studyId)));
+    }
+
+    private List<JsonNode> receivedInvites(Account account) throws Exception {
+        return data(perform(account, get("/api/study-invites/received")));
     }
 
     private Account register(String name) {
