@@ -24,6 +24,7 @@ import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -74,6 +75,8 @@ class LiveRoomClientTest {
     private final Map<String, State> states = new ConcurrentHashMap<>();
     private final List<String> roomNames = new CopyOnWriteArrayList<>();
     private final List<String> removed = new CopyOnWriteArrayList<>();
+    /** 내보내기 요청이 보낸 revoke_token_ts. 보내지 않으면 0이다. */
+    private final List<Long> revokedUntil = new CopyOnWriteArrayList<>();
     private final List<String> deletedRooms = new CopyOnWriteArrayList<>();
     private final List<String> authorizations = new CopyOnWriteArrayList<>();
     private final CountDownLatch finished = new CountDownLatch(1);
@@ -284,6 +287,22 @@ class LiveRoomClientTest {
         assertThat(removed).containsExactly("session-33/" + identity(SAME_MEMBER));
     }
 
+    /**
+     * LiveKit이 접속 중에 새로 준 토큰까지 무효로 만든다. LiveKit은 자기 시각과 60초 넘게 다른 값을 거절하므로
+     * 30초 뒤로 정하면 두 서버의 시계가 앞뒤로 30초까지 어긋나도 된다.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {REMOVAL, LOOKUP})
+    void removalRevokesTokensIssuedUntilThirtySecondsLater(String request) throws Throwable {
+        long before = Instant.now().getEpochSecond();
+        commandUsing(request).call();
+        long after = Instant.now().getEpochSecond();
+
+        assertThat(removed).containsExactly("session-33/" + identity(CONNECTION));
+        assertThat(revokedUntil).singleElement().satisfies(until ->
+                assertThat(until).as("epoch 초").isBetween(before + 30, after + 30));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {REMOVAL, DELETION})
     void successfulCommandNeedsNoResponseBody(String request) {
@@ -382,6 +401,7 @@ class LiveRoomClientTest {
             } else {
                 var target = LivekitRoom.RoomParticipantIdentity.parseFrom(body);
                 removed.add(target.getRoom() + "/" + target.getIdentity());
+                revokedUntil.add(target.getRevokeTokenTs());
                 send(exchange, 200, "application/protobuf", new byte[0]);
             }
         } catch (InterruptedException error) {
