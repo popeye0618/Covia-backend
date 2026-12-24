@@ -149,7 +149,7 @@ REDIS_SERVER=/absolute/path/to/redis-server ./gradlew redisIntegrationTest
 강퇴·목록 권한이 없거나 운영자가 자신이나 다른 운영자를 강퇴하려 하면 `403 / STUDY_ERR-012`다. 권한이 있어도 장을 강퇴하려 하면 `409 / STUDY_ERR-013`, 대상이 활성 정회원이 아니면 `404 / STUDY_ERR-006`이다.
 장이 아닌 멤버가 해제하면 `403 / STUDY_ERR-005`, 장이 목록에 없는 회원을 해제하면 `404 / STUDY_ERR-014`다.
 
-[강퇴·재참여 테스트](java/com/covia/api/study/StudyMemberRemovalIntegrationTest.java)와 [회차·경합 테스트](java/com/covia/api/studysession/StudyMemberRemovalSessionIntegrationTest.java)는 위의 테스트 전용 DB·Redis 환경에서 실행한다. 경합 확인에는 MySQL의 `performance_schema.data_lock_waits` 조회 권한이 필요하다.
+[강퇴·재참여 테스트](java/com/covia/api/study/StudyMemberRemovalIntegrationTest.java)와 [회차·경합 테스트](java/com/covia/api/studysession/StudyMemberRemovalSessionIntegrationTest.java)는 위의 테스트 전용 DB·Redis 환경에서 실행한다. 경합 확인에는 MySQL `performance_schema`의 `data_lock_waits`와 `threads` 조회 권한이 필요하다.
 
 ```sh
 ./gradlew test --tests '*StudyMemberRemovalIntegrationTest' --tests '*StudyMemberRemovalSessionIntegrationTest'
