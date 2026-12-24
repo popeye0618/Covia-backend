@@ -130,6 +130,31 @@ REDIS_SERVER=/absolute/path/to/redis-server ./gradlew redisIntegrationTest
 
 **2026-11-22 검증 결과** — 격리된 MySQL·Redis에서 기본 테스트 236건과 Redis 통합 테스트 23건, 총 259건이 실패·생략 없이 통과했다. 별도 빈 DB의 V13→V14 이관과 `bootJar`도 성공했다. 종료와 초대 수락, 승계와 후임의 계정 탈퇴가 겹치는 경우와 Redis 게스트 세션 회수 실패를 따로 재실행해 확인했다.
 
+### 스터디원 강퇴·강퇴 목록·해제
+
+정회원 로그인 쿠키를 보내고, DELETE 요청에는 `X-CSRF-TOKEN`을 함께 보낸다. 요청 본문은 없다. 유효한 CSRF 토큰을 보낸 미인증 요청은 401, 게스트와 CSRF 검증 실패는 403이다.
+스터디장은 운영자와 일반 스터디원을 강퇴할 수 있다. `REMOVE_STUDY_MEMBER`를 `LEADER_AND_OPERATORS`로 설정하면 운영자도 일반 스터디원을 강퇴하고 강퇴 목록을 볼 수 있다.
+
+| 요청 | 확인할 결과 |
+| --- | --- |
+| `DELETE /api/studies/{studyId}/members/{userId}` | 200, `data` 없음. 대상의 멤버십은 `REMOVED`가 되고 `left_at`에 강퇴 시각이 기록된다. |
+| `GET /api/studies/{studyId}/removed-members` | 200, `data`는 `userId`, `displayName`, `removedAt`을 담은 배열이다. 최근 강퇴 순이며 같은 시각이면 멤버십 ID가 큰 순이다. |
+| `DELETE /api/studies/{studyId}/removed-members/{userId}` | 스터디장만 해제할 수 있다. 200, `data` 없음. 기존 멤버십은 `LEFT`가 되고 `left_at`은 해제 시각으로 바뀐다. |
+
+1. 멤버 목록의 `userId`로 강퇴한 뒤 대상의 기존 세션으로 조회한다. 내 스터디 목록에서 해당 스터디만 사라지고 상세·멤버·회차 조회는 404다. 진행 중 회차의 화상 자리는 비워지고 기존 준비·질문·답변은 남는다.
+2. 강퇴 목록에 대상이 있는지 확인한다. 스스로 나간 회원, 탈퇴한 계정과 게스트는 빠진다. 이용 정지 계정은 목록에 남고 해제할 수 있다. 강퇴 중에는 이메일 초대 발급과 공유 코드 참여가 모두 409다.
+3. 장이 강퇴를 해제하면 목록에서 빠진다. 대상은 여전히 스터디를 볼 수 없고, 해제 전에 발급한 초대로는 참여할 수 없다. 해제 뒤 발급한 초대로 참여하면 이전 운영자도 일반 스터디원이 된다. 본인이 작성했던 준비·질문·답변을 다시 수정할 수 있는지 확인한다.
+
+요청자가 활성 멤버가 아니면 `404 / STUDY_ERR-001`이다. 종료된 스터디에서는 같은 권한으로 목록만 볼 수 있고 강퇴·해제는 `409 / STUDY_ERR-008`이다.
+강퇴·목록 권한이 없거나 운영자가 자신이나 다른 운영자를 강퇴하려 하면 `403 / STUDY_ERR-012`다. 권한이 있어도 장을 강퇴하려 하면 `409 / STUDY_ERR-013`, 대상이 활성 정회원이 아니면 `404 / STUDY_ERR-006`이다.
+장이 아닌 멤버가 해제하면 `403 / STUDY_ERR-005`, 장이 목록에 없는 회원을 해제하면 `404 / STUDY_ERR-014`다.
+
+[강퇴·재참여 테스트](java/com/covia/api/study/StudyMemberRemovalIntegrationTest.java)와 [회차·경합 테스트](java/com/covia/api/studysession/StudyMemberRemovalSessionIntegrationTest.java)는 위의 테스트 전용 DB·Redis 환경에서 실행한다. 경합 확인에는 MySQL의 `performance_schema.data_lock_waits` 조회 권한이 필요하다.
+
+```sh
+./gradlew test --tests '*StudyMemberRemovalIntegrationTest' --tests '*StudyMemberRemovalSessionIntegrationTest'
+```
+
 ## 첫 회차와 학습 준비
 
 V15 적용 후 모든 API 인스턴스가 진행 중 회차의 스터디 종료를 차단하는 버전인지 확인하고 `STUDY_SESSION_START_ENABLED=true`를 적용한다. local/test 프로필에서는 기본으로 열린다. 전체 종료 동작에는 기존 `STUDY_LIFECYCLE_ENABLED` 설정도 적용된다.
@@ -146,7 +171,7 @@ V15 적용 후 모든 API 인스턴스가 진행 중 회차의 스터디 종료�
 
 LiveKit의 참가 알림은 `POST /api/livekit/webhook`으로 받는다. 로그인과 CSRF 대신 LiveKit의 서명을 확인한다. 접속하면 자격을 다시 확인해 자리를 확정하고, 자격이 없거나 예약이 바뀌었으면 내보낸다. 종료 사유가 `PARTICIPANT_REMOVED`, `ROOM_DELETED`, `ROOM_CLOSED`면 자리를 바로 비운다. 중복 접속과 직접 나가기를 포함한 그 밖의 종료는 자리를 2분 동안 맡아 둔다. 웹 클라이언트가 재연결할 때도 직접 나갈 때와 같은 사유를 보내기 때문이다. 늦게 처리된 옛 연결의 알림은 참가자의 `joinedAtMs`로 구분해 무시한다. LiveKit 1.14.1에서 확인했으며, 이 값을 보내지 않는 버전은 쓸 수 없다. [알림 처리 테스트](java/com/covia/api/studysession/service/LiveEventServiceTest.java), [LiveKit 요청 테스트](java/com/covia/api/studysession/service/LiveRoomClientTest.java), [웹훅 API 테스트](java/com/covia/api/studysession/LiveWebhookApiIntegrationTest.java)는 LiveKit 서버 없이 실행된다. 실제 서버로 확인할 때는 LiveKit 설정의 `webhook.urls`에 이 주소를, `webhook.api_key`에 `LIVEKIT_API_KEY`와 같은 값을 넣는다.
 
-스터디 나가기, 회원 탈퇴, 화상 입장(기존 예약을 그대로 돌려줄 때는 제외), 화상 나가기(`POST /api/studies/{studyId}/sessions/{sessionId}/live/leave`, 본문은 `reservationId`), 회차 종료는 DB에서 자리를 바꾸면서 `live_disconnect_tasks`에 끊기 작업을 남긴다. 1초 간격의 예약 실행이 이 작업을 LiveKit에 요청하고, 실패하면 10초 뒤 다시 시도한다. 참가자 identity는 예약마다 다르다(`member-{회원 ID}-{예약 ID}`). 작업은 그 회원의 연결 중 현재 자리의 예약이 아닌 것만 끊으므로, 기기를 바꾸거나 나갔다가 바로 다시 들어온 새 연결은 유지된다. 첫 입장에도 작업을 남기는 것은, 참가 알림을 놓쳐 예약만 만료된 옛 연결이 남아 있을 수 있기 때문이다. LiveKit 설정이 비어 있으면 작업을 처리하지 않으며, 비운 자리가 없는 나가기·탈퇴는 작업도 남기지 않는다. 테스트를 실행하면 셸의 `LIVEKIT_*` 값은 무시한다. [작업 처리 테스트](java/com/covia/api/studysession/service/LiveDisconnectServiceTest.java)와 [통합 테스트](java/com/covia/api/studysession/LiveDisconnectIntegrationTest.java)는 LiveKit 서버 없이 실행된다. 통합 테스트는 예약 실행을 멈추고 작업을 직접 처리한다.
+스터디 나가기·강퇴, 회원 탈퇴, 화상 입장(기존 예약을 그대로 돌려줄 때는 제외), 화상 나가기(`POST /api/studies/{studyId}/sessions/{sessionId}/live/leave`, 본문은 `reservationId`), 회차 종료는 DB에서 자리를 바꾸면서 `live_disconnect_tasks`에 끊기 작업을 남긴다. 1초 간격의 예약 실행이 이 작업을 LiveKit에 요청하고, 실패하면 10초 뒤 다시 시도한다. 참가자 identity는 예약마다 다르다(`member-{회원 ID}-{예약 ID}`). 작업은 그 회원의 연결 중 현재 자리의 예약이 아닌 것만 끊으므로, 기기를 바꾸거나 나갔다가 바로 다시 들어온 새 연결은 유지된다. 첫 입장에도 작업을 남기는 것은, 참가 알림을 놓쳐 예약만 만료된 옛 연결이 남아 있을 수 있기 때문이다. LiveKit 설정이 비어 있으면 작업을 처리하지 않으며, 비운 자리가 없는 나가기·강퇴·탈퇴는 작업도 남기지 않는다. 테스트를 실행하면 셸의 `LIVEKIT_*` 값은 무시한다. [작업 처리 테스트](java/com/covia/api/studysession/service/LiveDisconnectServiceTest.java)와 [통합 테스트](java/com/covia/api/studysession/LiveDisconnectIntegrationTest.java)는 LiveKit 서버 없이 실행된다. 통합 테스트는 예약 실행을 멈추고 작업을 직접 처리한다.
 
 LiveKit의 알림을 놓칠 수 있으므로 30초마다 LiveKit의 실제 참가자와 DB의 자리를 비교한다. 알림이 오지 않은 접속은 참가 알림을 받은 것과 같은 규칙으로 자리를 확정하거나 내보낸다. 예약이 만료된 뒤에 처리해도 만료 전에 접속했고 예약이 자리에 남아 있으면 확정한다. 자리는 확정됐는데 참가자가 없으면 2분 동안 맡아 두고, 그 안에 같은 접속이 목록에 다시 보이면 되돌린다. 맡아 둔 자리에서 이미 끝났거나 목록에 없던 접속은 참가 알림이 늦게 와도 확정하거나 내보내지 않고 다음 비교에 맡긴다. 종료 알림을 처리한 접속은 목록에 남아 있어도 내보내지 않는다. 그 순간 같은 예약으로 다시 접속한 연결이 끊길 수 있기 때문이다. 끝난 회차의 방은 삭제하고, DB에 없는 회차의 방은 건드리지 않는다. 방 목록 조회가 실패하면 이번 비교를 모두 멈추고, 한 회차의 참가자 조회가 실패하면 그 회차만 건너뛴다. 참가자를 자기 DB와 비교하므로 LiveKit은 환경마다 따로 써야 한다. [통합 테스트](java/com/covia/api/studysession/LiveReconcileIntegrationTest.java)는 LiveKit 서버 없이 실행된다. 화상 통합 테스트의 계정·스터디·회차는 [LiveFixture](java/com/covia/api/studysession/LiveFixture.java)로 준비한다.
 
@@ -174,10 +199,16 @@ LiveKit의 알림을 놓칠 수 있으므로 30초마다 LiveKit의 실제 참�
 | `GET /api/studies/{studyId}/invites` | 없음 | 현재 스터디장이 보낸 이메일 초대 목록을 조회한다. |
 | `GET /api/study-invites/received` | 없음 | 로그인 회원의 활성 이메일 인증 수단에 해당하는 받은 초대 목록을 조회한다. |
 
-공유 코드는 로그인한 회원에게 최초 참여를 허용하는 수단이다. 만료 전 여러 회원이 사용할 수 있고,
+공유 코드는 로그인한 회원이 참여할 때 쓴다. 만료 전 여러 회원이 사용할 수 있고,
 참여 후에는 코드 만료와 관계없이 DB의 활성 멤버십으로 접근한다. 기존 활성 멤버의 재요청은 같은 멤버십을 반환한다.
-탈퇴·강퇴 이력이 있는 멤버의 재참여는 현재 409로 거절한다. 초대를 통한 게스트 최초 참여는 아직 지원하지 않으며,
-초대받은 비회원은 동일 이메일로 가입·로그인한 뒤 초대가 만료되기 전에 참여할 수 있다.
+초대를 통한 게스트 최초 참여는 아직 지원하지 않으며, 초대받은 비회원은 동일 이메일로 가입·로그인한 뒤 초대가 만료되기 전에 참여할 수 있다.
+
+공유 코드·이메일 토큰·받은 초대 목록 ID 모두 초대의 유효성을 먼저 확인한다. 이메일 초대는 수신자도 확인한다. 이후 세 경로에 같은 재참여 규칙을 적용한다.
+
+- 강퇴 중(`REMOVED`)에는 발급 시각과 관계없이 참여를 거절한다. 이메일 초대 발급은 `409 / INVITE_ERR-008`이며 초대 행을 저장하거나 메일을 보내지 않는다.
+- 스스로 나갔거나 강퇴가 해제된 회원(`LEFT`)은 나간 시각 또는 해제 시각(`left_at`)보다 **뒤에** 발급된 초대로만 참여할 수 있다. 같은 시각도 거절한다. `left_at`이 없는 옛 기록은 유효한 초대면 허용한다.
+- 공유 코드 발급 시각은 Redis에 저장된 만료 시각에서 유효시간을 뺀 값이고, 이메일 초대는 `created_at`이다. 강퇴 중이거나 발급 시각이 `left_at`과 같거나 앞서면 `409 / INVITE_ERR-005`이며 멤버십은 바뀌지 않는다.
+- 재참여하면 기존 멤버십을 `ACTIVE`로 되돌리고 역할은 `MEMBER`, `joined_at`은 재참여 시각, `left_at`은 null로 바꾼다. 이전에 쓴 준비·질문·답변도 계속 본인 것이다.
 
 이메일 초대는 발급·만료·취소·수락을 모두 DB 기준으로 처리하며 Redis 초대 키를 생성하거나 조회하지 않는다.
 32바이트 난수로 만든 43자 토큰의 SHA-256 해시만 DB에 저장한다. 신규 메일은 `/invite#token=...`로 연결된다.
@@ -214,7 +245,7 @@ SMTP 발송만 mock으로 대체해 외부로 메일을 보내지 않는다. 검
 - 미가입 이메일 초대 → 실제 가입 이메일 인증 → 회원가입 → 로그인 → 새 CSRF 토큰 → 참여·멤버 목록 조회. 이 흐름은 실제 Redis 세션 쿠키를 사용한다.
 - 실제 Redis TTL 만료와 만료된 저장 데이터, 잘못된 입력, 인증·CSRF 및 발급 권한 거절.
 - 동일 회원·동일 코드, 동일 회원·서로 다른 코드, 서로 다른 회원·동일 코드의 동시 요청.
-- 멤버십 INSERT 이후 실패 시 DB 롤백과 코드 재사용, 비활성 계정·이전 멤버·삭제된 스터디·이전 장의 초대 차단.
+- 멤버십 INSERT 이후 실패 시 DB 롤백과 코드 재사용, 비활성 계정의 참여와 이전 멤버의 옛 초대 사용 차단, 삭제된 스터디·이전 장의 초대 차단.
 - 멤버 목록의 응답 필드, 현재 장의 역할과 정렬, 비활성 대상 제외 및 다른 스터디·비멤버·전역 ADMIN의 접근 차단.
 - 보낸·받은 이메일 초대의 조회 범위, 미가입 수신자의 가입 후 목록 조회, DB 만료 시각에 따른 `EXPIRED` 표시.
 - 이메일·공유 코드 참여 후 양쪽 초대 목록에서 제외, 여러 번 발송한 초대의 일괄 수락 및 멤버십과 함께 롤백.
