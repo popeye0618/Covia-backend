@@ -187,7 +187,9 @@ LiveKit의 알림을 놓칠 수 있으므로 30초마다 LiveKit의 실제 참�
 
 내보낸 사람이 기존 토큰으로 다시 접속하지 못하도록 LiveKit 설정에서 `token_revocation.enabled`를 `true`로, `token_revocation.ttl`을 갱신된 토큰의 유효시간(약 10분)보다 긴 `15m`으로 설정한다. 토큰 무효화가 꺼져 있으면(기본값) 기존 토큰으로 다시 접속해 백엔드가 참가 알림을 처리할 때까지 영상과 음성을 받을 수 있다.
 
-백엔드와 LiveKit의 시계 차이는 30초 이내로 맞춘다. 백엔드는 갱신된 토큰까지 무효로 만들기 위해 내보내기 요청 시각보다 30초 뒤의 값을 epoch 초 단위로 `revoke_token_ts`에 보낸다. 이 값과 LiveKit 시각의 차이가 60초를 넘으면 LiveKit이 내보내기 요청을 400으로 거절한다.
+백엔드와 LiveKit의 시계 차이는 25초 이내로 맞춘다. 백엔드는 갱신된 토큰까지 무효로 만들기 위해 내보내기 요청 시각보다 30초 뒤의 값을 epoch 초 단위로 `revoke_token_ts`에 보낸다. LiveKit은 초 단위로 이 값보다 먼저 발급된 토큰만 막으므로, 차이가 30초에 가까우면 내보내기 직전에 갱신된 토큰이 남을 수 있다. 이 값과 LiveKit 시각의 차이가 60초를 넘으면 LiveKit이 내보내기 요청을 400으로 거절한다.
+
+**배포 순서** — V20을 적용하고 모든 API 인스턴스를 새 버전으로 전환한 뒤 `LIVEKIT_*`를 설정한다. V19까지의 버전은 끊기 작업의 예약 ID를 읽지 않아, LiveKit이 설정된 채 새 버전과 함께 실행되면 접속 중이 아닌 사람의 작업을 토큰 무효화 없이 지울 수 있다. 이전 버전으로 되돌릴 때는 먼저 새 버전에서 `reservation_id`가 있는 `live_disconnect_tasks` 행이 모두 처리됐는지 확인하거나 `LIVEKIT_*`를 비운다.
 
 1. 멤버 목록의 `userId`로 `DELETE /api/studies/{studyId}/sessions/{sessionId}/live/participants/{userId}`를 요청한다. 정회원 로그인 쿠키와 `X-CSRF-TOKEN`을 보내고 본문은 비운다. 대상이 접속 중이 아니어도 응답은 200이고 `data`는 없다. LiveKit identity나 예약 ID를 보내면 `400 / COM_ERR-001`이다.
 2. 다른 회원이 빈 자리에 바로 입장할 수 있는지, 예약 실행이 대상의 연결만 끊는지 확인한다. 같은 대상을 다시 강퇴해도 200이고 `session_entry_bans`에는 최초 `banned_at`으로 한 건만 남는다. 화상 강퇴는 취소할 수 없다.

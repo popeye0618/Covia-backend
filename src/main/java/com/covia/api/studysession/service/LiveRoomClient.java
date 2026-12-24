@@ -97,7 +97,8 @@ public class LiveRoomClient {
     }
 
     public void remove(long sessionId, Connection connection) {
-        // LiveKit은 60초 넘게 차이 나는 값을 거절하므로 양쪽 시계가 앞뒤로 30초까지 어긋나도 되도록 한다.
+        // LiveKit은 60초 넘게 차이 나는 값을 거절하고, 초 단위로 이 값보다 먼저 발급된 토큰만 막는다.
+        // 반올림과 요청 지연을 빼도 양쪽 시계가 앞뒤로 25초까지 어긋나도 된다.
         long revokeTokenTs = Instant.now().plusSeconds(30).getEpochSecond();
         execute(requireClient().removeParticipant(LiveKitNames.roomName(sessionId), connection.identity(), revokeTokenTs));
     }
