@@ -29,7 +29,7 @@ def existing(number, body, login=BOT):
 class PathTest(unittest.TestCase):
     def test_only_ordinary_feature_code_is_automatic(self):
         for name in (API + "studysession/SessionService.java", API + "study/service/StudyService.java",
-                     API + "question/service/QuestionService.java", "src/test/README.md",
+                     API + "question/service/QuestionService.java", "src/test/README.md", ".env.example",
                      "src/test/java/com/covia/api/auth/controller/AuthControllerTest.java",
                      "src/main/resources/templates/mail/study-invitation.html"):
             self.assertEqual([], merge.needs_human([{"filename": name}]), name)
@@ -43,7 +43,8 @@ class PathTest(unittest.TestCase):
                      API + "BackendApplication.java", "src/main/java/db/migration/V16__Backfill.java",
                      "src/main/resources/db/migration/V16__스터디.sql", "src/main/resources/redis/signup/verify-code.lua",
                      "src/main/resources/application.yaml", "build.gradle", "gradle.properties", "AGENTS.md",
-                     ".github/scripts/merge.py", "config/checkstyle/checkstyle.xml", "Dockerfile"):
+                     ".github/scripts/merge.py", "config/checkstyle/checkstyle.xml", "Dockerfile",
+                     ".env", ".env.production", ".env.example.local", ".env.example\n", "deploy/.env.example"):
             self.assertEqual([name], merge.needs_human([{"filename": name}]), name)
 
     def test_moving_a_protected_file_still_needs_a_human(self):
