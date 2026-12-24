@@ -10,6 +10,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /** 두 요청의 순서를 실제 DB 잠금 대기로 고정한다. {@code performance_schema}의 조회 권한이 필요하다. */
@@ -44,6 +45,19 @@ final class LockOverlap {
                 return waiting;
             });
             pending.get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    /** first의 트랜잭션이 끝나기 전에 second가 그 잠금을 기다리지 않고 끝나는지 확인한다. */
+    void runWithoutWaiting(Step first, Step second) {
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            transactions.executeWithoutResult(status -> {
+                runUnchecked(first);
+                assertThat(worker.submit(() -> {
+                    second.run();
+                    return null;
+                })).as("먼저 시작한 요청이 커밋되기 전").succeedsWithin(Duration.ofSeconds(10));
+            });
         }
     }
 
