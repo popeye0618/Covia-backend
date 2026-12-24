@@ -729,7 +729,6 @@ class LiveParticipantRemovalIntegrationTest {
     @Test
     void removalLocksAccountsByIdThenStudyThenMembershipThenSessionThenSeats() throws Exception {
         assertThat(member).isBetween(leader, operator);
-        fixture.reserve(member, study, session);
 
         for (long caller : List.of(leader, operator)) {
             var rows = List.of(
@@ -742,6 +741,9 @@ class LiveParticipantRemovalIntegrationTest {
             for (int held = 0; held < rows.size() - 1; held++) {
                 var blocking = rows.get(held);
                 var later = rows.subList(held + 1, rows.size());
+                // 앞의 강퇴가 비운 자리를 다시 채워, 사용 중인 자리만 먼저 잠그는 경우도 찾는다.
+                db.update("delete from session_entry_bans where session_id=?", session);
+                fixture.reserve(member, study, session);
                 overlap.run(() -> db.queryForList(blocking + " for update"), () -> accepts(remove(caller, member)),
                         () -> later.forEach(row -> assertThatCode(() -> db.queryForList(row + " for update nowait"))
                                 .as("[%s]를 기다리는 동안 [%s]", blocking, row).doesNotThrowAnyException()));
