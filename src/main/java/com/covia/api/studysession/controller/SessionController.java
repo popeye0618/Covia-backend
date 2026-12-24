@@ -17,6 +17,7 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -84,6 +85,14 @@ public class SessionController {
             @AuthenticationPrincipal LoginUserDetails caller, @PathVariable long studyId,
             @PathVariable long sessionId, @Valid @RequestBody SessionLeaveIn input) {
         liveEntry.leave(caller.getUserId(), studyId, sessionId, input.reservationId());
+        return ApiResponse.ok();
+    }
+
+    @DeleteMapping("/{sessionId}/live/participants/{userId}")
+    public ResponseEntity<ApiResponse<Void>> removeParticipant(
+            @AuthenticationPrincipal LoginUserDetails caller, @PathVariable long studyId,
+            @PathVariable long sessionId, @PathVariable long userId) {
+        liveEntry.removeParticipant(caller.getUserId(), studyId, sessionId, userId);
         return ApiResponse.ok();
     }
 

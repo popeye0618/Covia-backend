@@ -27,10 +27,15 @@ public class LiveDisconnectService implements StudyLiveAccess {
     @Transactional(propagation = Propagation.MANDATORY)
     public void leave(long userId, Collection<Long> studyIds) {
         for (long sessionId : sessions.lockLiveSessions(studyIds)) {
-            boolean released = seats.releaseMember(sessionId, userId);
-            if (released || rooms.isConfigured()) {
-                tasks.enqueueMember(sessionId, userId);
-            }
+            releaseMember(sessionId, userId);
+        }
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    void releaseMember(long sessionId, long userId) {
+        boolean released = seats.releaseMember(sessionId, userId);
+        if (released || rooms.isConfigured()) {
+            tasks.enqueueMember(sessionId, userId);
         }
     }
 

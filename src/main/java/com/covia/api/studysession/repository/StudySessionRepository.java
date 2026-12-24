@@ -80,6 +80,13 @@ public class StudySessionRepository implements StudyActivity {
                 .params(sessionId, userId).query(Integer.class).optional().isPresent();
     }
 
+    public void banEntry(long sessionId, long userId) {
+        db.sql("""
+                insert into session_entry_bans(session_id, user_id) values (?, ?)
+                on duplicate key update banned_at = session_entry_bans.banned_at
+                """).params(sessionId, userId).update();
+    }
+
     @Override
     public void requireNoLiveSession(long studyId) {
         var live = db.sql("select session_no from study_sessions where study_id=? and live_slot=1 for update")

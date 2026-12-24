@@ -31,6 +31,13 @@ public class SessionAccess {
         return store.lockHeader(study, session);
     }
 
+    public void lockForParticipantRemoval(long callerId, long studyId, long sessionId, long targetUserId) {
+        studies.lockForVideoRemoval(callerId, studyId, targetUserId, SessionErrorCode.DENIED);
+        if (store.lockHeader(studyId, sessionId).status() != SessionStatus.IN_PROGRESS) {
+            throw SessionErrorCode.PHASE.failure();
+        }
+    }
+
     public SessionHeaderOut prepare(long user, long study, long session, StudyAction action) {
         var header = write(user, study, session, List.of(), action);
         preparing(header);

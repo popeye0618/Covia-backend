@@ -1,6 +1,7 @@
 package com.covia.api.study.service;
 
 import com.covia.api.global.error.BizException;
+import com.covia.api.global.error.ErrorCode;
 import com.covia.api.study.api.SessionStudyAccess;
 import com.covia.api.study.api.StudyActivity;
 import com.covia.api.study.api.StudyLiveAccess;
@@ -89,23 +90,33 @@ public class StudyService implements SessionStudyAccess {
     @Transactional
     public void removeMember(Long callerId, Long studyId, Long targetUserId) {
         var activeAccounts = accounts.lockActiveDisplayNames(List.of(callerId, targetUserId));
-        var caller = requireMemberForUpdate(callerId, studyId, activeAccounts.containsKey(callerId));
-        caller.getStudy().requireActive();
-        requireRemovalPermission(caller);
+        var caller = requireActiveCaller(callerId, studyId, activeAccounts);
+        requireRemovalPermission(caller, StudyAction.REMOVE_STUDY_MEMBER, StudyErrorCode.REMOVAL_DENIED);
         var target = requireActiveTarget(studyId, targetUserId, activeAccounts);
         target.remove(caller.effectiveRole());
         liveAccess.leave(targetUserId, List.of(studyId));
     }
 
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void lockForVideoRemoval(long callerId, long studyId, long targetUserId, ErrorCode denied) {
+        var activeAccounts = accounts.lockActiveDisplayNames(List.of(callerId, targetUserId));
+        var caller = requireActiveCaller(callerId, studyId, activeAccounts);
+        requireRemovalPermission(caller, StudyAction.REMOVE_VIDEO_PARTICIPANT, denied);
+        var target = requireActiveTarget(studyId, targetUserId, activeAccounts);
+        target.requireRemovableBy(caller.effectiveRole(), denied);
+    }
+
     public List<StudyRemovedMemberOut> listRemovedMembers(Long userId, Long studyId) {
-        requireRemovalPermission(requireVisibleMember(userId, studyId));
+        var caller = requireVisibleMember(userId, studyId);
+        requireRemovalPermission(caller, StudyAction.REMOVE_STUDY_MEMBER, StudyErrorCode.REMOVAL_DENIED);
         return members.findRemovedMembers(studyId);
     }
 
-    private void requireRemovalPermission(StudyMember caller) {
-        var scope = caller.getStudy().getPermissions().get(StudyAction.REMOVE_STUDY_MEMBER);
+    private void requireRemovalPermission(StudyMember caller, StudyAction action, ErrorCode denied) {
+        var scope = caller.getStudy().getPermissions().get(action);
         if (scope == null || !scope.allows(caller.effectiveRole())) {
-            throw new BizException(StudyErrorCode.REMOVAL_DENIED);
+            throw new BizException(denied);
         }
     }
 
@@ -157,6 +168,12 @@ public class StudyService implements SessionStudyAccess {
                 .orElseThrow(() -> new BizException(StudyErrorCode.STUDY_NOT_FOUND)).leave();
     }
 
+    private StudyMember requireActiveCaller(long callerId, long studyId, Map<Long, String> activeAccounts) {
+        var caller = requireMemberForUpdate(callerId, studyId, activeAccounts.containsKey(callerId));
+        caller.getStudy().requireActive();
+        return caller;
+    }
+
     private StudyMember requireActiveTarget(Long studyId, Long userId, Map<Long, String> activeAccounts) {
         if (!activeAccounts.containsKey(userId)) {
             throw new BizException(StudyErrorCode.ACTIVE_MEMBER_NOT_FOUND);
@@ -171,8 +188,7 @@ public class StudyService implements SessionStudyAccess {
         var users = new TreeSet<>(participants);
         users.add(userId);
         var active = accounts.lockActiveDisplayNames(users);
-        var caller = requireMemberForUpdate(userId, studyId, active.containsKey(userId));
-        caller.getStudy().requireActive();
+        var caller = requireActiveCaller(userId, studyId, active);
         for (long participant : participants) {
             if (participant != userId) {
                 requireActiveTarget(studyId, participant, active);
