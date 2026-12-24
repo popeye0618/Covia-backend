@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 MARKER = "<!-- covia-merge -->"
 KST = timezone(timedelta(hours=9))
 # 여기에 맞는 파일만 자동 머지한다. 새로운 위치의 파일은 기본으로 사람이 확인한다.
-AUTO = re.compile(r"^src/test/|^src/main/resources/templates/|^src/main/java/com/covia/api/(?!auth/|user/)[^/]+/")
+AUTO = re.compile(r"^\.env\.example\Z|^src/test/|^src/main/resources/templates/"
+                  r"|^src/main/java/com/covia/api/(?!auth/|user/)[^/]+/")
 # 허용된 위치 안에서도 이름으로 알 수 있는 인증·설정·마이그레이션은 사람이 확인한다.
 # 이름에 드러나지 않는 변경은 AI 검증자가 코드를 읽고 판단해 ai-review 상태에 남긴다.
 PROTECTED = re.compile(r"^src/main/.*(/login/|/config/|migration|Auth|Login|Guest|Password|Security|Config)")
