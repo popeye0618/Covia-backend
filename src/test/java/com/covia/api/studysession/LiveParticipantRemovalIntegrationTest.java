@@ -195,7 +195,8 @@ class LiveParticipantRemovalIntegrationTest {
             case "LEFT", "REMOVED" -> setMembership(operator, state);
             case "SUSPENDED" -> setAccount(operator, state);
             case "삭제된 스터디" -> db.update("update studies set deleted_at=now() where id=?", study);
-            default -> requested = UNKNOWN;
+            case "없는 스터디" -> requested = UNKNOWN;
+            default -> throw new IllegalArgumentException(state);
         }
 
         assertRejected(caller, requested, session, member, StudyErrorCode.STUDY_NOT_FOUND);
@@ -211,7 +212,8 @@ class LiveParticipantRemovalIntegrationTest {
             case "LEFT", "REMOVED" -> setMembership(member, state);
             case "다른 스터디 멤버" -> target = fixture.addMember(fixture.createStudy());
             case "SUSPENDED", "DORMANT", "WITHDRAWN" -> setAccount(member, state);
-            default -> target = UNKNOWN;
+            case "없는 회원" -> target = UNKNOWN;
+            default -> throw new IllegalArgumentException(state);
         }
 
         assertRejected(leader, study, session, target, StudyErrorCode.ACTIVE_MEMBER_NOT_FOUND);
@@ -301,6 +303,7 @@ class LiveParticipantRemovalIntegrationTest {
             var reservation = fixture.reserve(member, study, session);
             long joinedAtMs = LiveFixture.nextJoinedAtMs();
             switch (state) {
+                case "예약함" -> { }
                 case "접속함" -> confirm(reservation, joinedAtMs);
                 case "연결이 끊겨 맡아 둠" -> {
                     confirm(reservation, joinedAtMs);
@@ -308,7 +311,7 @@ class LiveParticipantRemovalIntegrationTest {
                 }
                 case "예약이 만료됨" -> fixture.expireAfterSeconds(session, member, -60);
                 case "화상에서 나감" -> liveEntry.leave(member, study, session, reservation);
-                default -> { }
+                default -> throw new IllegalArgumentException(state);
             }
         }
         fixture.clearTasks(session);
@@ -596,7 +599,8 @@ class LiveParticipantRemovalIntegrationTest {
             switch (change) {
                 case "운영자 해제" -> studies.updateMemberRole(leader, study, operator, StudyRole.MEMBER);
                 case "권한 회수" -> delegate(study, PermissionScope.LEADER_ONLY);
-                default -> fixture.promote(operator, study, StudyRole.LEADER);
+                case "스터디장 승계" -> fixture.promote(operator, study, StudyRole.LEADER);
+                default -> throw new IllegalArgumentException(change);
             }
         }, () -> rejects(remove(caller, member), SessionErrorCode.DENIED));
 
