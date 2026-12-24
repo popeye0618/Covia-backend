@@ -191,14 +191,14 @@ class StudyMemberRemovalIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"참여한 적 없음", "LEFT", "REMOVED", "다른 스터디 멤버", "탈퇴한 계정", "없는 회원"})
+    @ValueSource(strings = {"참여한 적 없음", "LEFT", "REMOVED", "다른 스터디 멤버", "SUSPENDED", "DORMANT", "WITHDRAWN", "없는 회원"})
     void onlyAnActiveMemberOfTheStudyCanBeRemoved(String state) throws Exception {
         long target = member.id();
         switch (state) {
             case "참여한 적 없음" -> target = register("외부인").id();
             case "LEFT", "REMOVED" -> setMembership(member, state);
             case "다른 스터디 멤버" -> target = join(createStudy(leader), register("다른 스터디원"), "MEMBER").id();
-            case "탈퇴한 계정" -> setAccount(member, "WITHDRAWN");
+            case "SUSPENDED", "DORMANT", "WITHDRAWN" -> setAccount(member, state);
             default -> target = UNKNOWN;
         }
         var before = memberships();
@@ -250,12 +250,13 @@ class StudyMemberRemovalIntegrationTest {
         }
     }
 
-    /** 강퇴 시각이 같으면 나중에 생긴 멤버십이 먼저다. 정지된 계정은 보이고 탈퇴한 계정은 보이지 않는다. */
+    /** 강퇴 시각이 같으면 나중에 생긴 멤버십이 먼저다. 정지·휴면 계정은 보이고 탈퇴한 계정은 보이지 않는다. */
     @Test
     void listShowsOnlyThisStudysRemovedAccountsFromTheMostRecent() throws Exception {
         var first = removedAt(studyId, "먼저 가입", "2026-03-02T10:20:30.123456");
         var second = removedAt(studyId, "다음 가입", "2026-03-03T10:20:30");
-        var third = removedAt(studyId, "나중 가입", "2026-03-01T10:20:30");
+        var dormant = removedAt(studyId, "휴면 계정", "2026-03-01T10:20:30");
+        setAccount(dormant, "DORMANT");
         var suspended = removedAt(studyId, "같은 시각에 강퇴된 정지 계정", "2026-03-02T10:20:30.123456");
         setAccount(suspended, "SUSPENDED");
         removedAt(createStudy(leader), "다른 스터디에서 강퇴", "2026-03-04T10:20:30");
@@ -272,7 +273,7 @@ class StudyMemberRemovalIntegrationTest {
                         tuple(second.id(), "다음 가입", LocalDateTime.parse("2026-03-03T10:20:30")),
                         tuple(suspended.id(), "같은 시각에 강퇴된 정지 계정", LocalDateTime.parse("2026-03-02T10:20:30.123456")),
                         tuple(first.id(), "먼저 가입", LocalDateTime.parse("2026-03-02T10:20:30.123456")),
-                        tuple(third.id(), "나중 가입", LocalDateTime.parse("2026-03-01T10:20:30")));
+                        tuple(dormant.id(), "휴면 계정", LocalDateTime.parse("2026-03-01T10:20:30")));
         assertThat(data).allSatisfy(row ->
                 assertThat(row.propertyNames()).containsExactlyInAnyOrder("userId", "displayName", "removedAt"));
     }
@@ -307,7 +308,10 @@ class StudyMemberRemovalIntegrationTest {
         invite(unjoinedStudy, member).andExpect(status().isCreated());
     }
 
-    /** 공유 코드는 강퇴된 회원을 가려 발급할 수 없으므로 강퇴 뒤에 발급된 초대도 참여할 때 거절해야 한다. */
+    /**
+     * 강퇴 목록에 있으면 계정이 정지·휴면이어도 초대할 수 없다. 탈퇴한 계정은 목록에 없으므로 막지 않는다.
+     * 공유 코드는 강퇴된 회원을 가려 발급할 수 없으므로 강퇴 뒤에 발급된 초대도 참여할 때 거절해야 한다.
+     */
     @Test
     void removedMemberCannotReturnWithAnyInvitationNorBeInvitedAgain() throws Exception {
         String oldCode = issueCode();
@@ -320,7 +324,10 @@ class StudyMemberRemovalIntegrationTest {
         var memberships = memberships();
         var invites = invites();
 
-        expect(invite(studyId, target), Outcome.RECIPIENT_REMOVED);
+        for (String state : List.of("SUSPENDED", "DORMANT", "ACTIVE")) {
+            setAccount(target, state);
+            expect(invite(studyId, target), Outcome.RECIPIENT_REMOVED);
+        }
         verifyNoInteractions(emailSender);
         assertThat(invites()).isEqualTo(invites);
 
@@ -334,7 +341,18 @@ class StudyMemberRemovalIntegrationTest {
             expect(use(InvitePath.EMAIL_TOKEN, target, token), Outcome.REJOIN_BLOCKED);
             expect(use(InvitePath.RECEIVED_LIST, target, token), Outcome.REJOIN_BLOCKED);
         }
+        setAccount(target, "WITHDRAWN");
+        invite(studyId, target).andExpect(status().isCreated());
         assertThat(memberships()).isEqualTo(memberships);
+    }
+
+    /** 강퇴된 수신자를 함께 찾도록 바뀐 조회가, 활성 계정만 이미 참여 중으로 보던 기존 규칙을 바꾸지 않는다. */
+    @ParameterizedTest
+    @ValueSource(strings = {"SUSPENDED", "DORMANT"})
+    void participatingMemberWithAnInactiveAccountCanStillBeInvited(String state) throws Exception {
+        setAccount(member, state);
+
+        invite(studyId, member).andExpect(status().isCreated());
     }
 
     /** 참여 중에 초대를 다시 쓰면 역할과 가입 시각이 그대로고, 나간 뒤에는 새 초대로만 일반 스터디원이 된다. */
@@ -400,7 +418,7 @@ class StudyMemberRemovalIntegrationTest {
         expect(use(InvitePath.EMAIL_TOKEN, member, token), expected);
     }
 
-    /** 강퇴 목록과 같은 기준이다. 정지된 계정은 해제할 수 있고, 강퇴 뒤 탈퇴한 계정은 해제할 수 없다. */
+    /** 강퇴 목록과 같은 기준이다. 정지·휴면 계정은 해제할 수 있고, 강퇴 뒤 탈퇴한 계정은 해제할 수 없다. */
     @Test
     void onlyMembersOnTheRemovedListCanBeReleased() throws Exception {
         studies.leave(member.id(), studyId);
@@ -408,6 +426,8 @@ class StudyMemberRemovalIntegrationTest {
         setAccount(withdrawn, "WITHDRAWN");
         var suspended = removedAt(studyId, "정지된 계정", "2026-03-01T10:20:30");
         setAccount(suspended, "SUSPENDED");
+        var dormant = removedAt(studyId, "휴면 계정", "2026-03-01T10:20:30");
+        setAccount(dormant, "DORMANT");
         var before = memberships();
 
         for (long target : List.of(operator.id(), member.id(), withdrawn.id(), register("외부인").id(), UNKNOWN)) {
@@ -415,7 +435,9 @@ class StudyMemberRemovalIntegrationTest {
         }
         assertThat(memberships()).isEqualTo(before);
 
-        assertChange(releaseRequest(studyId, suspended.id()), leader, suspended, Outcome.OK, "LEFT");
+        for (var releasable : List.of(suspended, dormant)) {
+            assertChange(releaseRequest(studyId, releasable.id()), leader, releasable, Outcome.OK, "LEFT");
+        }
     }
 
     /** 새 행을 만들지 않고 나간 기록을 일반 스터디원으로 되살리며, 어느 경로로 참여하든 받은 이메일 초대를 수락 처리한다. */
