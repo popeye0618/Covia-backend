@@ -5,6 +5,7 @@ import com.covia.api.studysession.repository.LiveDisconnectTasks;
 import com.covia.api.studysession.repository.LiveDisconnectTasks.Task;
 import com.covia.api.studysession.repository.SessionSeatRepository;
 import com.covia.api.studysession.repository.StudySessionRepository;
+import com.covia.api.studysession.service.LiveRoomClient.Connection;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -13,6 +14,8 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.UUID;
 
 @Slf4j
 @Service
@@ -33,9 +36,9 @@ public class LiveDisconnectService implements StudyLiveAccess {
 
     @Transactional(propagation = Propagation.MANDATORY)
     void releaseMember(long sessionId, long userId) {
-        boolean released = seats.releaseMember(sessionId, userId);
-        if (released || rooms.isConfigured()) {
-            tasks.enqueueMember(sessionId, userId);
+        var reservation = seats.releaseMember(sessionId, userId);
+        if (reservation.isPresent() || rooms.isConfigured()) {
+            tasks.enqueueMember(sessionId, userId, reservation.orElse(null));
         }
     }
 
@@ -52,7 +55,7 @@ public class LiveDisconnectService implements StudyLiveAccess {
             if (task.userId() == null) {
                 rooms.deleteRoom(task.sessionId());
             } else {
-                disconnectMember(task.sessionId(), task.userId());
+                disconnectMember(task.sessionId(), task.userId(), task.reservationId());
             }
             tasks.complete(task.id());
             return;
@@ -66,10 +69,17 @@ public class LiveDisconnectService implements StudyLiveAccess {
         }
     }
 
-    private void disconnectMember(long sessionId, long userId) {
-        var connections = rooms.listConnections(sessionId).stream()
-                .filter(connection -> connection.userId() == userId)
-                .toList();
+    private void disconnectMember(long sessionId, long userId, UUID reservationId) {
+        var connections = new LinkedHashSet<Connection>();
+        for (var connection : rooms.listConnections(sessionId)) {
+            if (connection.userId() == userId) {
+                connections.add(connection);
+            }
+        }
+        // 목록에 없는 예약도 내보내야 이미 발급된 토큰이 무효가 된다.
+        if (reservationId != null) {
+            connections.add(new Connection(userId, reservationId));
+        }
         if (connections.isEmpty()) {
             return;
         }

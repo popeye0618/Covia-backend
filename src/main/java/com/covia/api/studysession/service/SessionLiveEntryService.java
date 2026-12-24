@@ -9,6 +9,7 @@ import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.repository.LiveDisconnectTasks;
 import com.covia.api.studysession.repository.SessionSeatRepository;
 import com.covia.api.studysession.repository.SessionSeatRepository.RecordedConnection;
+import com.covia.api.studysession.repository.SessionSeatRepository.Seat;
 import com.covia.api.studysession.repository.SessionSeatRepository.SeatSnapshot;
 import com.covia.api.studysession.repository.StudySessionRepository;
 import lombok.RequiredArgsConstructor;
@@ -66,8 +67,11 @@ public class SessionLiveEntryService {
         var reservationId = UUID.randomUUID();
         var expiresAt = now.plus(RESERVATION_TTL);
         seats.reserve(sessionId, target.seatNo(), userId, deviceId, reservationId, expiresAt);
-        // 참가 알림을 놓치면 만료된 자리를 다른 회원이 가져가도 옛 연결이 남을 수 있다.
-        disconnectTasks.enqueueMember(sessionId, userId);
+        // 첫 입장처럼 보여도 참가 알림을 놓친 옛 연결이 남아 있을 수 있다.
+        disconnectTasks.enqueueMember(sessionId, userId, ownSeat.map(Seat::reservationId).orElse(null));
+        if (target.userId() != null && target.userId() != userId) {
+            disconnectTasks.enqueueMember(sessionId, target.userId(), target.reservationId());
+        }
         return new SessionSeatDecision.Reserved(reservationId, expiresAt.toInstant(ZoneOffset.UTC));
     }
 
@@ -75,7 +79,7 @@ public class SessionLiveEntryService {
     public void leave(long userId, long studyId, long sessionId, UUID reservationId) {
         sessionAccess.lockForLiveEntry(userId, studyId, sessionId);
         if (seats.release(sessionId, userId, reservationId)) {
-            disconnectTasks.enqueueMember(sessionId, userId);
+            disconnectTasks.enqueueMember(sessionId, userId, reservationId);
         }
     }
 
