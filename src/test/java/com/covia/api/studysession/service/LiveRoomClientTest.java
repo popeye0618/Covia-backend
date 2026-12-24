@@ -289,7 +289,7 @@ class LiveRoomClientTest {
 
     /**
      * LiveKit이 접속 중에 새로 준 토큰까지 무효로 만든다. LiveKit은 자기 시각과 60초 넘게 다른 값을 거절하므로
-     * 30초 뒤로 정하면 두 서버의 시계가 앞뒤로 30초까지 어긋나도 된다.
+     * 30초 뒤로 정하면 초 단위 반올림과 요청 지연을 빼도 두 서버의 시계가 앞뒤로 25초까지 어긋나도 된다.
      */
     @ParameterizedTest
     @ValueSource(strings = {REMOVAL, LOOKUP})
