@@ -193,6 +193,25 @@ class StudyMigrationIntegrationTest {
                 .isInstanceOf(DataIntegrityViolationException.class);
         assertThatThrownBy(() -> db.update("insert into live_disconnect_tasks(session_id) values (999)"))
                 .isInstanceOf(DataIntegrityViolationException.class);
+
+        var tasksBefore = db.queryForList("select id, session_id, user_id, next_attempt_at from live_disconnect_tasks order by id");
+        var reservations = Flyway.configure().dataSource(source).target("20").load();
+        reservations.migrate();
+        reservations.validate();
+        assertThat(db.queryForList("select id, session_id, user_id, next_attempt_at from live_disconnect_tasks order by id"))
+                .hasSize(3).isEqualTo(tasksBefore);
+        assertThat(db.queryForObject("select count(*) from live_disconnect_tasks where reservation_id is null", Integer.class))
+                .isEqualTo(3);
+        assertThat(db.queryForList("""
+                select column_type, collation_name, is_nullable from information_schema.columns
+                where table_schema=database() and column_name='reservation_id'
+                    and table_name in ('session_entry_seats','live_disconnect_tasks')
+                """)).as("자리 표와 같은 형식").hasSize(2).satisfies(columns ->
+                assertThat(columns.getFirst()).isEqualTo(columns.getLast()));
+        assertThat(db.queryForObject("""
+                select count(*) from information_schema.statistics where table_schema=database()
+                    and table_name='live_disconnect_tasks' and column_name='user_id'
+                """, Integer.class)).as("외래 키 때문에 생긴 인덱스").isZero();
         db.update("delete from study_sessions where id=701");
         assertThat(db.queryForObject("select count(*) from live_disconnect_tasks", Integer.class)).isZero();
     }
