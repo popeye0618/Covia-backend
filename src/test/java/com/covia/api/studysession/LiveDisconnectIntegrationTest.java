@@ -591,12 +591,12 @@ class LiveDisconnectIntegrationTest {
 
     @Test
     void dueTasksAreFoundOldestFirstUpToOneHundred() {
-        var reservations = new HashMap<Long, UUID>();
+        var reservations = new ArrayList<UUID>();
         for (int i = 0; i < 101; i++) {
             // 자리에서 빠진 예약이 없는 작업도 섞는다.
             var reservation = i % 2 == 0 ? UUID.randomUUID() : null;
             tasks.enqueueMember(session, member, reservation);
-            reservations.put(taskIds(session).getLast(), reservation);
+            reservations.add(reservation);
         }
         // 다른 작업이 남아 있어도 앞에 오도록 오래된 시각을 쓴다. 가장 나중에 넣은 작업의 시각이 가장 이르다.
         db.update("update live_disconnect_tasks set next_attempt_at='2000-01-02' where session_id=?", session);
@@ -609,9 +609,10 @@ class LiveDisconnectIntegrationTest {
         db.update("update live_disconnect_tasks set next_attempt_at='2000-01-03' where id=?", room);
 
         var expected = new ArrayList<LiveDisconnectTasks.Task>();
-        expected.add(new LiveDisconnectTasks.Task(ids.getLast(), session, member, reservations.get(ids.getLast())));
-        ids.subList(1, 100).forEach(id -> expected.add(
-                new LiveDisconnectTasks.Task(id, session, member, reservations.get(id))));
+        expected.add(new LiveDisconnectTasks.Task(ids.getLast(), session, member, reservations.getLast()));
+        for (int i = 1; i < 100; i++) {
+            expected.add(new LiveDisconnectTasks.Task(ids.get(i), session, member, reservations.get(i)));
+        }
         assertThat(tasks.findDue()).isEqualTo(expected);
 
         tasks.complete(ids.get(1));
