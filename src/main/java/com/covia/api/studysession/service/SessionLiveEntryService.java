@@ -29,7 +29,8 @@ public class SessionLiveEntryService {
     private final SessionAccess sessionAccess;
     private final StudySessionRepository sessions;
     private final SessionSeatRepository seats;
-    private final LiveDisconnectTasks disconnects;
+    private final LiveDisconnectTasks disconnectTasks;
+    private final LiveDisconnectService disconnects;
 
     @Transactional
     public SessionSeatDecision join(long userId, long studyId, long sessionId, boolean recordingConsent,
@@ -66,7 +67,7 @@ public class SessionLiveEntryService {
         var expiresAt = now.plus(RESERVATION_TTL);
         seats.reserve(sessionId, target.seatNo(), userId, deviceId, reservationId, expiresAt);
         // 참가 알림을 놓치면 만료된 자리를 다른 회원이 가져가도 옛 연결이 남을 수 있다.
-        disconnects.enqueueMember(sessionId, userId);
+        disconnectTasks.enqueueMember(sessionId, userId);
         return new SessionSeatDecision.Reserved(reservationId, expiresAt.toInstant(ZoneOffset.UTC));
     }
 
@@ -74,8 +75,16 @@ public class SessionLiveEntryService {
     public void leave(long userId, long studyId, long sessionId, UUID reservationId) {
         sessionAccess.lockForLiveEntry(userId, studyId, sessionId);
         if (seats.release(sessionId, userId, reservationId)) {
-            disconnects.enqueueMember(sessionId, userId);
+            disconnectTasks.enqueueMember(sessionId, userId);
         }
+    }
+
+    @Transactional
+    public void removeParticipant(long callerId, long studyId, long sessionId, long targetUserId) {
+        sessionAccess.lockForParticipantRemoval(callerId, studyId, sessionId, targetUserId);
+        // 입장과 같은 순서로 강퇴 기록을 먼저 잠가 다른 회차의 첫 입장과 교착을 피한다.
+        sessions.banEntry(sessionId, targetUserId);
+        disconnects.releaseMember(sessionId, targetUserId);
     }
 
     @Transactional
