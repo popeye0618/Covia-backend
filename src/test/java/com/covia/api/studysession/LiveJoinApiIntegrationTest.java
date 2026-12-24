@@ -1,15 +1,11 @@
 package com.covia.api.studysession;
 
-import com.covia.api.auth.security.LoginUserDetails;
 import com.covia.api.global.error.CommonErrorCode;
 import com.covia.api.global.error.ErrorCode;
 import com.covia.api.study.error.StudyErrorCode;
-import com.covia.api.studysession.dto.SessionPlanUpdateIn;
-import com.covia.api.studysession.enums.RecordingMode;
 import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.service.SessionLiveEntryService;
 import com.covia.api.studysession.service.SessionService;
-import com.covia.api.user.api.login.dto.LoginAccount;
 import org.assertj.core.api.InstanceOfAssertFactories;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -35,10 +31,10 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import static com.covia.api.studysession.LiveApi.login;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
@@ -165,14 +161,14 @@ class LiveJoinApiIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = {"", ",\"recordingConsent\":null", ",\"recordingConsent\":false"})
     void recordedSessionRejectsMissingConsent(String consent) throws Exception {
-        long session = startRecordedSession();
+        long session = fixture.startRecordedSession(study);
         rejects(request(member, session, "{\"deviceId\":\"%s\"%s}".formatted(UUID.randomUUID(), consent)),
                 SessionErrorCode.RECORDING_CONSENT_REQUIRED);
     }
 
     @Test
     void recordedSessionAcceptsConsent() throws Exception {
-        long session = startRecordedSession();
+        long session = fixture.startRecordedSession(study);
         request(member, session, "{\"deviceId\":\"%s\",\"recordingConsent\":true}".formatted(UUID.randomUUID()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("READY"));
     }
@@ -282,14 +278,6 @@ class LiveJoinApiIntegrationTest {
         }
     }
 
-    private long startRecordedSession() {
-        long session = fixture.createSession(study);
-        sessions.edit(leader, study, session, new SessionPlanUpdateIn(0L, "회차", "목표", null, null,
-                RecordingMode.AUDIO, List.of()));
-        sessions.start(leader, study, session);
-        return session;
-    }
-
     private String reservationOf(long session, long userId) {
         return db.queryForObject("select reservation_id from session_entry_seats where session_id=? and user_id=?",
                 String.class, session, userId);
@@ -309,10 +297,6 @@ class LiveJoinApiIntegrationTest {
 
     private static String deviceOnly(UUID device) {
         return "{\"deviceId\":\"%s\"}".formatted(device);
-    }
-
-    private static RequestPostProcessor login(long userId) {
-        return user(new LoginUserDetails(new LoginAccount(userId, "member@example.test", null, "USER", true)));
     }
 
     private ResultActions request(long userId, long session, String body) throws Exception {

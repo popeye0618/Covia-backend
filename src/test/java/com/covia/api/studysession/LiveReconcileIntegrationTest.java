@@ -51,7 +51,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
@@ -61,7 +60,6 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -96,6 +94,7 @@ class LiveReconcileIntegrationTest {
     @Autowired BeanFactory beans;
     @MockitoBean LiveRoomClient rooms;
     private LiveFixture fixture;
+    private LockOverlap overlap;
     private long leader;
     private long member;
     private long study;
@@ -107,6 +106,7 @@ class LiveReconcileIntegrationTest {
     @BeforeEach
     void prepare() {
         fixture = new LiveFixture(beans);
+        overlap = new LockOverlap(beans);
         leader = fixture.leader;
         study = fixture.createStudy();
         member = fixture.addMember(study);
@@ -461,7 +461,7 @@ class LiveReconcileIntegrationTest {
             var waiting = transactions.execute(status -> {
                 db.queryForObject("select id from users where id=? for update", Long.class, member);
                 var pending = worker.submit(reconciler::reconcile);
-                awaitLockWait(pending);
+                overlap.awaitWaiting(pending);
                 // 이 트랜잭션에서 실행되므로 기다리는 비교보다 먼저 자리를 바꾸고 함께 커밋한다.
                 leaveAndBeHeldByAnotherServer(gone);
                 held.set(seats(session));
@@ -743,7 +743,7 @@ class LiveReconcileIntegrationTest {
                     joined(missing);
                     return null;
                 });
-                awaitLockWait(pending);
+                overlap.awaitWaiting(pending);
                 // 이 트랜잭션에서 실행되므로 알림보다 먼저 자리를 바꾸고 함께 커밋한다.
                 reconciler.reconcile();
                 return pending;
@@ -1004,7 +1004,7 @@ class LiveReconcileIntegrationTest {
                 db.queryForObject("select id from users where id=? for update", Long.class, member);
                 var reconciling = worker.submit(() -> logsWhileReconciling(Level.WARN));
                 // 이 회원의 확정이 잠금을 기다리기 시작하면 그 조회만 취소해 DB 오류를 낸다.
-                var waiting = awaitLockWait(reconciling);
+                var waiting = overlap.awaitWaiting(reconciling);
                 db.execute("kill query " + waiting.getFirst());
                 assertThat(reconciling).succeedsWithin(Duration.ofSeconds(10));
                 return reconciling.resultNow();
@@ -1029,7 +1029,7 @@ class LiveReconcileIntegrationTest {
             var reconciling = transactions.execute(status -> {
                 db.queryForObject("select id from study_sessions where id=? for update", Long.class, session);
                 var pending = worker.submit(reconciler::reconcile);
-                awaitLockWait(pending);
+                overlap.awaitWaiting(pending);
                 assertThatCode(() -> db.queryForList(
                         "select seat_no from session_entry_seats where session_id=? for update nowait", session))
                         .doesNotThrowAnyException();
@@ -1254,17 +1254,6 @@ class LiveReconcileIntegrationTest {
                 participant.sid(), participant.joinedAtMs(), reason);
         events.handle(LiveWebhook.sign(body, LiveWebhookApiIntegrationTest.KEY, LiveWebhookApiIntegrationTest.SECRET,
                 Instant.now().plusSeconds(300)), body);
-    }
-
-    /** 이 트랜잭션의 잠금을 기다리기 시작하면, 기다리는 DB 연결의 ID를 돌려준다. */
-    private List<Long> awaitLockWait(Future<?> waiting) {
-        return await().pollInSameThread().pollInterval(Duration.ofMillis(20)).atMost(Duration.ofSeconds(10))
-                .failFast("잠금을 기다리지 않고 끝났다", waiting::isDone)
-                .until(() -> db.queryForList("""
-                        select t.processlist_id from performance_schema.data_lock_waits w
-                        join performance_schema.threads t on t.thread_id=w.requesting_thread_id
-                        where w.blocking_thread_id=ps_current_thread_id()
-                        """, Long.class), found -> !found.isEmpty());
     }
 
     private void requested(String request) throws SQLException {
