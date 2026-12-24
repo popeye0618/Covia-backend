@@ -95,6 +95,10 @@ public class StudyInviteStore {
                 leaderVersion = 0L;
             }
         }
+
+        public Instant issuedAt() {
+            return expiresAt.minus(CODE_TTL);
+        }
     }
 
     public record IssuedInvite(

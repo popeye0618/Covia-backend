@@ -3,6 +3,7 @@ package com.covia.api.study.service;
 import com.covia.api.global.error.BizException;
 import com.covia.api.global.util.InviteTokenGenerator;
 import com.covia.api.study.entity.StudyInvite;
+import com.covia.api.study.entity.StudyMember;
 import com.covia.api.study.error.StudyInviteErrorCode;
 import com.covia.api.study.repository.StudyInviteRepository;
 import lombok.RequiredArgsConstructor;
@@ -26,8 +27,12 @@ public class StudyEmailInviteService {
     @Transactional
     public IssuedEmailInvite issue(Long userId, Long studyId, String email) {
         var study = studies.lockForInvitation(userId, studyId);
-        if (invites.recipientIsActiveMember(studyId, email)) {
+        var status = invites.findRecipientMemberStatus(studyId, email).orElse(null);
+        if (status == StudyMember.Status.ACTIVE) {
             throw new BizException(StudyInviteErrorCode.ALREADY_MEMBER);
+        }
+        if (status == StudyMember.Status.REMOVED) {
+            throw new BizException(StudyInviteErrorCode.RECIPIENT_REMOVED);
         }
         Instant createdAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
         Instant expiresAt = createdAt.plus(INVITE_LIFETIME);

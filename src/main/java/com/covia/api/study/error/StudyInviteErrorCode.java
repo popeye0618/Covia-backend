@@ -27,7 +27,7 @@ public enum StudyInviteErrorCode implements ErrorCode {
     ),
     REJOIN_BLOCKED(
             "INVITE_ERR-005", HttpStatus.CONFLICT,
-            "탈퇴하거나 강퇴된 스터디에는 현재 초대로 재참여할 수 없습니다."
+            "나가거나 강퇴된 스터디에는 현재 초대로 참여할 수 없습니다. 새 초대가 필요합니다."
     ),
     ISSUE_FAILED(
             "INVITE_ERR-006", HttpStatus.SERVICE_UNAVAILABLE,
@@ -36,6 +36,10 @@ public enum StudyInviteErrorCode implements ErrorCode {
     ALREADY_MEMBER(
             "INVITE_ERR-007", HttpStatus.CONFLICT,
             "이미 참여 중인 스터디원입니다."
+    ),
+    RECIPIENT_REMOVED(
+            "INVITE_ERR-008", HttpStatus.CONFLICT,
+            "강퇴를 해제한 뒤 다시 초대해주세요."
     );
 
     private final String code;

@@ -3,6 +3,7 @@ package com.covia.api.study.entity;
 import com.covia.api.global.error.BizException;
 import com.covia.api.study.enums.StudyRole;
 import com.covia.api.study.error.StudyErrorCode;
+import com.covia.api.study.error.StudyInviteErrorCode;
 import jakarta.persistence.*;
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -83,6 +84,31 @@ public class StudyMember {
         }
         memberStatus = Status.LEFT;
         leftAt = LocalDateTime.now();
+    }
+
+    public void remove(StudyRole callerRole) {
+        var role = effectiveRole();
+        if (role == StudyRole.LEADER) {
+            throw new BizException(StudyErrorCode.LEADER_CANNOT_BE_REMOVED);
+        }
+        if (role == StudyRole.OPERATOR && callerRole != StudyRole.LEADER) {
+            throw new BizException(StudyErrorCode.REMOVAL_DENIED);
+        }
+        memberStatus = Status.REMOVED;
+        leftAt = LocalDateTime.now();
+    }
+
+    public void rejoin(LocalDateTime issuedAt) {
+        if (memberStatus == Status.ACTIVE) {
+            return;
+        }
+        if (memberStatus != Status.LEFT || (leftAt != null && !issuedAt.isAfter(leftAt))) {
+            throw new BizException(StudyInviteErrorCode.REJOIN_BLOCKED);
+        }
+        memberStatus = Status.ACTIVE;
+        memberRole = StudyRole.MEMBER;
+        joinedAt = LocalDateTime.now();
+        leftAt = null;
     }
 
     public StudyRole effectiveRole() {

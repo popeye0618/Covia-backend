@@ -1,6 +1,7 @@
 package com.covia.api.study.repository;
 
 import com.covia.api.study.dto.StudyMemberOut;
+import com.covia.api.study.dto.StudyRemovedMemberOut;
 import com.covia.api.study.entity.StudyMember;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -40,6 +41,22 @@ public interface StudyMemberRepository extends JpaRepository<StudyMember, Long> 
                      m.joinedAt, m.id
             """)
     List<StudyMemberOut> findVisibleMembers(Long userId, Long studyId);
+
+    @Query("""
+            select new com.covia.api.study.dto.StudyRemovedMemberOut(m.userId, u.displayName, m.leftAt)
+            from StudyMember m join User u on u.id = m.userId
+            where m.study.id = :studyId and m.memberStatus = REMOVED and u.status <> WITHDRAWN
+            order by m.leftAt desc, m.id desc
+            """)
+    List<StudyRemovedMemberOut> findRemovedMembers(Long studyId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+            select m from StudyMember m join User u on u.id = m.userId
+            where m.study.id = :studyId and m.userId = :userId
+              and m.memberStatus = REMOVED and u.status <> WITHDRAWN
+            """)
+    Optional<StudyMember> findRemovedForUpdate(Long userId, Long studyId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""

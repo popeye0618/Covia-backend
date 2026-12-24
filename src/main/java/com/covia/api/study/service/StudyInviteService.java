@@ -32,6 +32,7 @@ import org.thymeleaf.context.Context;
 
 import java.time.Instant;
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
@@ -41,9 +42,10 @@ import java.util.List;
 public class StudyInviteService {
 
     private static final String EMAIL_SUBJECT = "[Covia] 스터디 초대가 도착했습니다";
+    private static final ZoneId SEOUL = ZoneId.of("Asia/Seoul");
     private static final DateTimeFormatter EMAIL_DATE_FORMAT = DateTimeFormatter
             .ofPattern("yyyy-MM-dd HH:mm")
-            .withZone(ZoneId.of("Asia/Seoul"));
+            .withZone(SEOUL);
 
     private final StudyService studyService;
     private final StudyRepository studyRepository;
@@ -134,7 +136,7 @@ public class StudyInviteService {
                 .orElseThrow(() -> new BizException(StudyInviteErrorCode.INVALID_INVITE));
 
         requireValidForStudy(invite, study);
-        return joinStudy(userId, study);
+        return joinStudy(userId, study, invite.issuedAt());
     }
 
     @Transactional(readOnly = true)
@@ -183,7 +185,7 @@ public class StudyInviteService {
                 || memberRepository.findByStudy_IdAndUserId(study.getId(), userId).isEmpty())) {
             throw new BizException(StudyInviteErrorCode.INVALID_INVITE);
         }
-        return joinStudy(userId, study);
+        return joinStudy(userId, study, invite.getCreatedAt());
     }
 
     private void requireValidEmail(StudyInvite invite, Study study) {
@@ -199,12 +201,9 @@ public class StudyInviteService {
         }
     }
 
-    private StudyOut joinStudy(Long userId, Study study) {
+    private StudyOut joinStudy(Long userId, Study study, Instant issuedAt) {
         var existing = memberRepository.findByStudy_IdAndUserId(study.getId(), userId);
-
-        if (existing.isPresent() && existing.get().getMemberStatus() != StudyMember.Status.ACTIVE) {
-            throw new BizException(StudyInviteErrorCode.REJOIN_BLOCKED);
-        }
+        existing.ifPresent(member -> member.rejoin(LocalDateTime.ofInstant(issuedAt, SEOUL)));
         StudyMember member = existing.orElseGet(() -> memberRepository.save(new StudyMember(study, userId)));
         // 공유 코드로 참여한 경우에도 같은 스터디·수신자의 이메일 초대를 함께 수락 처리한다.
         emailInvites.acceptForMember(study.getId(), userId);
