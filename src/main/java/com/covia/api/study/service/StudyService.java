@@ -8,9 +8,11 @@ import com.covia.api.study.dto.StudyCreateIn;
 import com.covia.api.study.dto.StudyMemberOut;
 import com.covia.api.study.dto.StudyOut;
 import com.covia.api.study.dto.StudyPermissionsUpdateIn;
+import com.covia.api.study.dto.StudyRemovedMemberOut;
 import com.covia.api.study.dto.StudyUpdateIn;
 import com.covia.api.study.entity.Study;
 import com.covia.api.study.entity.StudyMember;
+import com.covia.api.study.enums.StudyAction;
 import com.covia.api.study.enums.StudyRole;
 import com.covia.api.study.error.StudyErrorCode;
 import com.covia.api.study.error.StudyInviteErrorCode;
@@ -85,6 +87,39 @@ public class StudyService implements SessionStudyAccess {
     }
 
     @Transactional
+    public void removeMember(Long callerId, Long studyId, Long targetUserId) {
+        var activeAccounts = accounts.lockActiveDisplayNames(List.of(callerId, targetUserId));
+        var caller = requireMemberForUpdate(callerId, studyId, activeAccounts.containsKey(callerId));
+        caller.getStudy().requireActive();
+        requireRemovalPermission(caller);
+        var target = requireActiveTarget(studyId, targetUserId, activeAccounts);
+        target.remove(caller.effectiveRole());
+        liveAccess.leave(targetUserId, List.of(studyId));
+    }
+
+    public List<StudyRemovedMemberOut> listRemovedMembers(Long userId, Long studyId) {
+        requireRemovalPermission(requireVisibleMember(userId, studyId));
+        return members.findRemovedMembers(studyId);
+    }
+
+    private void requireRemovalPermission(StudyMember caller) {
+        var scope = caller.getStudy().getPermissions().get(StudyAction.REMOVE_STUDY_MEMBER);
+        if (scope == null || !scope.allows(caller.effectiveRole())) {
+            throw new BizException(StudyErrorCode.REMOVAL_DENIED);
+        }
+    }
+
+    @Transactional
+    public void releaseRemovedMember(Long callerId, Long studyId, Long targetUserId) {
+        var activeAccounts = accounts.lockActiveDisplayNames(List.of(callerId, targetUserId));
+        var caller = requireMemberForUpdate(callerId, studyId, activeAccounts.containsKey(callerId));
+        caller.getStudy().requireActive();
+        requireLeader(caller);
+        members.findRemovedForUpdate(targetUserId, studyId)
+                .orElseThrow(() -> new BizException(StudyErrorCode.REMOVED_MEMBER_NOT_FOUND)).leave();
+    }
+
+    @Transactional
     public StudyOut transferLeadership(Long callerId, Long studyId, Long successorId, long expectedLeaderVersion) {
         var activeAccounts = accounts.lockActiveDisplayNames(List.of(callerId, successorId));
         var leader = requireLeaderForUpdate(callerId, studyId, activeAccounts.containsKey(callerId));
@@ -152,10 +187,14 @@ public class StudyService implements SessionStudyAccess {
 
     private StudyMember requireLeaderForUpdate(Long userId, Long studyId, boolean activeAccount) {
         var member = requireMemberForUpdate(userId, studyId, activeAccount);
+        requireLeader(member);
+        return member;
+    }
+
+    private void requireLeader(StudyMember member) {
         if (member.effectiveRole() != StudyRole.LEADER) {
             throw new BizException(StudyErrorCode.LEADER_REQUIRED);
         }
-        return member;
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
@@ -185,8 +224,12 @@ public class StudyService implements SessionStudyAccess {
     }
 
     public StudyOut detail(Long userId, Long studyId) {
+        return StudyOut.from(requireVisibleMember(userId, studyId));
+    }
+
+    private StudyMember requireVisibleMember(Long userId, Long studyId) {
         return members.findVisible(userId, studyId).stream()
-                .findFirst().map(StudyOut::from).orElseThrow(() -> new BizException(StudyErrorCode.STUDY_NOT_FOUND));
+                .findFirst().orElseThrow(() -> new BizException(StudyErrorCode.STUDY_NOT_FOUND));
     }
 
     public StudyOut detailForGuest(

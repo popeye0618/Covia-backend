@@ -2,6 +2,7 @@ package com.covia.api.study.repository;
 
 import com.covia.api.study.dto.StudyInviteOut;
 import com.covia.api.study.entity.StudyInvite;
+import com.covia.api.study.entity.StudyMember;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
@@ -62,12 +63,14 @@ public interface StudyInviteRepository extends JpaRepository<StudyInvite, Long> 
     List<StudyInviteOut> findReceived(Long userId);
 
     @Query("""
-            select count(m) > 0 from StudyMember m join User u on u.id = m.userId
+            select m.memberStatus from StudyMember m join User u on u.id = m.userId
                 join AuthIdentity a on a.user.id = u.id
-            where m.study.id = :studyId and m.memberStatus = ACTIVE and u.status = ACTIVE
+            where m.study.id = :studyId
+                and ((m.memberStatus = ACTIVE and u.status = ACTIVE)
+                    or (m.memberStatus = REMOVED and u.status <> WITHDRAWN))
                 and a.provider = EMAIL and a.status = ACTIVE and a.providerSubject = :email
             """)
-    boolean recipientIsActiveMember(Long studyId, String email);
+    Optional<StudyMember.Status> findRecipientMemberStatus(Long studyId, String email);
 
     @Modifying
     @Query("""

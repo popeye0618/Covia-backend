@@ -9,6 +9,7 @@ import com.covia.api.study.dto.StudyMemberOut;
 import com.covia.api.study.dto.StudyMemberRoleUpdateIn;
 import com.covia.api.study.dto.StudyOut;
 import com.covia.api.study.dto.StudyPermissionsUpdateIn;
+import com.covia.api.study.dto.StudyRemovedMemberOut;
 import com.covia.api.study.dto.StudyUpdateIn;
 import com.covia.api.study.service.StudyService;
 import jakarta.validation.Valid;
@@ -67,6 +68,34 @@ public class StudyController {
     ) {
         var member = studies.updateMemberRole(caller.getUserId(), studyId, userId, input.role());
         return ApiResponse.ok(CommonSuccessCode.OK, null, member);
+    }
+
+    @DeleteMapping("/{studyId:[0-9]+}/members/{userId:[0-9]+}")
+    public ResponseEntity<ApiResponse<Void>> removeMember(
+            @AuthenticationPrincipal LoginUserDetails caller,
+            @PathVariable Long studyId,
+            @PathVariable Long userId
+    ) {
+        studies.removeMember(caller.getUserId(), studyId, userId);
+        return ApiResponse.ok();
+    }
+
+    @GetMapping("/{studyId:[0-9]+}/removed-members")
+    public ResponseEntity<ApiResponse<List<StudyRemovedMemberOut>>> listRemovedMembers(
+            @AuthenticationPrincipal LoginUserDetails caller,
+            @PathVariable Long studyId
+    ) {
+        return ApiResponse.ok(CommonSuccessCode.OK, null, studies.listRemovedMembers(caller.getUserId(), studyId));
+    }
+
+    @DeleteMapping("/{studyId:[0-9]+}/removed-members/{userId:[0-9]+}")
+    public ResponseEntity<ApiResponse<Void>> releaseRemovedMember(
+            @AuthenticationPrincipal LoginUserDetails caller,
+            @PathVariable Long studyId,
+            @PathVariable Long userId
+    ) {
+        studies.releaseRemovedMember(caller.getUserId(), studyId, userId);
+        return ApiResponse.ok();
     }
 
     @PatchMapping("/{studyId:[0-9]+}")
