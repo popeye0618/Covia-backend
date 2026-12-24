@@ -6,6 +6,7 @@ import com.covia.api.global.error.CommonErrorCode;
 import com.covia.api.study.api.StudyLiveAccess;
 import com.covia.api.study.error.StudyErrorCode;
 import com.covia.api.study.service.StudyService;
+import com.covia.api.studysession.LiveFixture.Disconnect;
 import com.covia.api.studysession.dto.SessionSeatDecision;
 import com.covia.api.studysession.error.SessionErrorCode;
 import com.covia.api.studysession.repository.LiveDisconnectTasks;
@@ -116,7 +117,7 @@ class LiveDisconnectIntegrationTest {
 
     @Test
     void leavingTheStudyFreesOnlyTheMembersSeatInItsLiveSession() {
-        connect(member, study, session);
+        var reservation = connect(member, study, session);
         var leaderSeat = connect(leader, study, session);
         long otherStudy = fixture.createStudy();
         fixture.addToStudy(otherStudy, member);
@@ -128,7 +129,7 @@ class LiveDisconnectIntegrationTest {
         studies.leave(member, study);
 
         assertThat(seatsOf(session)).isEqualTo(Map.of(leader, leaderSeat));
-        assertThat(tasksOf(session)).containsExactly(member);
+        assertThat(fixture.disconnectsOf(session)).containsExactly(new Disconnect(member, reservation));
         assertThat(seatsOf(otherSession)).isEqualTo(Map.of(member, otherSeat));
         assertThat(tasksOf(otherSession)).isEmpty();
     }
@@ -161,11 +162,14 @@ class LiveDisconnectIntegrationTest {
         fixture.addToStudy(leftStudy, member);
         studies.leave(member, leftStudy);
         long startedAfterLeaving = fixture.startSession(leftStudy);
+        var reservation = fixture.reserve(member, otherStudy, otherSession);
+        fixture.clearTasks(otherSession);
 
         withdrawal.withdraw(member, new WithdrawalIn(LiveFixture.PASSWORD));
 
-        assertThat(tasksOf(session)).containsExactly(member);
-        assertThat(tasksOf(otherSession)).containsExactly(member);
+        assertThat(fixture.disconnectsOf(session)).as("자리가 없던 회차").containsExactly(new Disconnect(member, null));
+        assertThat(fixture.disconnectsOf(otherSession)).as("자리가 있던 회차")
+                .containsExactly(new Disconnect(member, reservation));
         assertThat(tasksOf(ended)).as("끝난 회차").isEmpty();
         assertThat(tasksOf(preparing)).as("시작하지 않은 회차").isEmpty();
         assertThat(tasksOf(startedAfterLeaving)).as("이미 나간 스터디").isEmpty();
@@ -197,7 +201,7 @@ class LiveDisconnectIntegrationTest {
         accepts(leaveLive(member, study, session, reservation));
 
         assertThat(seatsOf(session)).isEqualTo(Map.of(leader, leaderSeat));
-        assertThat(tasksOf(session)).containsExactly(member);
+        assertThat(fixture.disconnectsOf(session)).containsExactly(new Disconnect(member, reservation));
     }
 
     @Test
@@ -283,6 +287,64 @@ class LiveDisconnectIntegrationTest {
 
         assertThat(seatsOf(session)).isEqualTo(Map.of(member, reservation));
         assertThat(tasksOf(session)).isEmpty();
+    }
+
+    /** 자리에서 빠진 예약은 본인 것이든 다른 회원 것이든 작업에 남아야 그 토큰을 무효로 만들 수 있다. */
+    @ParameterizedTest
+    @ValueSource(strings = {"첫 입장", "기기 전환", "만료 뒤 재입장", "다른 회원의 만료된 자리에 입장"})
+    void enteringRecordsTheReservationsItPushedOut(String entry) {
+        var expected = new ArrayList<Disconnect>();
+        switch (entry) {
+            case "첫 입장" -> {
+                connect(leader, study, session);
+                fixture.clearTasks(session);
+                fixture.reserve(member, study, session);
+                expected.add(new Disconnect(member, null));
+            }
+            case "기기 전환" -> {
+                var old = connect(member, study, session);
+                fixture.clearTasks(session);
+                switchDevice(member, study, session, old);
+                expected.add(new Disconnect(member, old));
+            }
+            case "만료 뒤 재입장" -> {
+                fixture.reserve(leader, study, session);
+                var old = fixture.reserve(member, study, session);
+                // 자기 자리를 다시 쓰므로 다른 회원의 만료된 자리는 그대로다.
+                fixture.expireAfterSeconds(session, leader, -60);
+                fixture.expireAfterSeconds(session, member, -60);
+                fixture.clearTasks(session);
+                fixture.reserve(member, study, session);
+                expected.add(new Disconnect(member, old));
+            }
+            case "다른 회원의 만료된 자리에 입장" -> {
+                var old = fixture.reserve(leader, study, session);
+                fixture.expireAfterSeconds(session, leader, -60);
+                fixture.clearTasks(session);
+                fixture.reserve(member, study, session);
+                assertThat(seatsOf(session)).containsOnlyKeys(member);
+                expected.addAll(List.of(new Disconnect(member, null), new Disconnect(leader, old)));
+            }
+            default -> throw new IllegalArgumentException(entry);
+        }
+
+        assertThat(fixture.disconnectsOf(session)).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    /**
+     * 입장은 스터디와 회차를 잠근 채 자리를 잃은 회원의 작업을 남긴다. 그때 그 회원의 계정 행까지 잠그려 하면, 계정을 잠그고
+     * 스터디를 기다리는 그 회원의 요청과 교착된다.
+     */
+    @Test
+    void takingAnExpiredSeatDoesNotDeadlockWithARequestOfItsFormerHolder() throws Exception {
+        fixture.reserve(member, study, session);
+        fixture.expireAfterSeconds(session, member, -60);
+
+        overlap.run(() -> db.queryForList("select id from studies where id=? for update", study),
+                () -> fixture.reserve(member, study, session),
+                () -> fixture.reserve(leader, study, session));
+
+        assertThat(seatsOf(session)).containsOnlyKeys(leader, member);
     }
 
     /** 새 기기가 접속했는지와 관계없이 옛 기기만 바로 끊는다. */
@@ -431,7 +493,7 @@ class LiveDisconnectIntegrationTest {
     /** 조회하는 사이 회원이 다시 입장했다. 조회 전에 읽은 자리로 판단하면 새 연결을 끊는다. */
     @Test
     void connectionOfASeatTakenDuringTheLookupIsKept() {
-        tasks.enqueueMember(session, member);
+        tasks.enqueueMember(session, member, null);
         long first = taskIds(session).getFirst();
         when(rooms.listConnections(session)).thenAnswer(call -> List.of(connection(member, connect(member, study, session))));
 
@@ -444,10 +506,10 @@ class LiveDisconnectIntegrationTest {
 
     @Test
     void taskRequestedWhileTheSameMemberIsProcessedRemains() {
-        tasks.enqueueMember(session, member);
+        tasks.enqueueMember(session, member, null);
         long first = taskIds(session).getFirst();
         when(rooms.listConnections(session)).thenAnswer(call -> {
-            tasks.enqueueMember(session, member);
+            tasks.enqueueMember(session, member, null);
             return List.of();
         });
 
@@ -459,7 +521,7 @@ class LiveDisconnectIntegrationTest {
     /** 서버 두 대가 같은 작업을 읽고, 한쪽이 끝낸 뒤 다른 쪽이 실패한다. */
     @Test
     void lateFailureOfAnotherServerNeitherRevivesTheTaskNorTouchesANewerOne() throws Exception {
-        tasks.enqueueMember(session, member);
+        tasks.enqueueMember(session, member, null);
         var slowIsWaiting = new CountDownLatch(1);
         var releaseSlow = new CountDownLatch(1);
         var lookups = new AtomicInteger();
@@ -480,7 +542,7 @@ class LiveDisconnectIntegrationTest {
                 assertThat(lookups).as("두 서버가 같은 작업을 처리했다").hasValue(2);
                 assertThat(tasksOf(session)).isEmpty();
 
-                tasks.enqueueMember(session, member);
+                tasks.enqueueMember(session, member, null);
                 var newer = db.queryForList("select * from live_disconnect_tasks where session_id=?", session);
                 releaseSlow.countDown();
                 slow.get(10, TimeUnit.SECONDS);
@@ -497,7 +559,7 @@ class LiveDisconnectIntegrationTest {
     void liveKitIsCalledWithoutHoldingADatabaseConnection() {
         connect(member, study, session);
         fixture.clearTasks(session);
-        tasks.enqueueMember(session, leader);
+        tasks.enqueueMember(session, leader, null);
         tasks.enqueueRoom(session);
         var holding = new ArrayList<Boolean>();
         when(rooms.listConnections(session)).thenAnswer(call -> {
@@ -529,8 +591,12 @@ class LiveDisconnectIntegrationTest {
 
     @Test
     void dueTasksAreFoundOldestFirstUpToOneHundred() {
+        var reservations = new HashMap<Long, UUID>();
         for (int i = 0; i < 101; i++) {
-            tasks.enqueueMember(session, member);
+            // 자리에서 빠진 예약이 없는 작업도 섞는다.
+            var reservation = i % 2 == 0 ? UUID.randomUUID() : null;
+            tasks.enqueueMember(session, member, reservation);
+            reservations.put(taskIds(session).getLast(), reservation);
         }
         // 다른 작업이 남아 있어도 앞에 오도록 오래된 시각을 쓴다. 가장 나중에 넣은 작업의 시각이 가장 이르다.
         db.update("update live_disconnect_tasks set next_attempt_at='2000-01-02' where session_id=?", session);
@@ -543,12 +609,13 @@ class LiveDisconnectIntegrationTest {
         db.update("update live_disconnect_tasks set next_attempt_at='2000-01-03' where id=?", room);
 
         var expected = new ArrayList<LiveDisconnectTasks.Task>();
-        expected.add(new LiveDisconnectTasks.Task(ids.getLast(), session, member));
-        ids.subList(1, 100).forEach(id -> expected.add(new LiveDisconnectTasks.Task(id, session, member)));
+        expected.add(new LiveDisconnectTasks.Task(ids.getLast(), session, member, reservations.get(ids.getLast())));
+        ids.subList(1, 100).forEach(id -> expected.add(
+                new LiveDisconnectTasks.Task(id, session, member, reservations.get(id))));
         assertThat(tasks.findDue()).isEqualTo(expected);
 
         tasks.complete(ids.get(1));
-        assertThat(tasks.findDue().getLast()).isEqualTo(new LiveDisconnectTasks.Task(room, session, null));
+        assertThat(tasks.findDue().getLast()).isEqualTo(new LiveDisconnectTasks.Task(room, session, null, null));
     }
 
     @Test

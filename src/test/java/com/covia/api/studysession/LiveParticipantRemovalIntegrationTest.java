@@ -9,6 +9,7 @@ import com.covia.api.study.enums.StudyRole;
 import com.covia.api.study.error.StudyErrorCode;
 import com.covia.api.study.service.StudyInviteService;
 import com.covia.api.study.service.StudyService;
+import com.covia.api.studysession.LiveFixture.Disconnect;
 import com.covia.api.studysession.LiveFixture.Exit;
 import com.covia.api.studysession.dto.DiscussionTextIn;
 import com.covia.api.studysession.error.SessionErrorCode;
@@ -55,6 +56,8 @@ import static com.covia.api.studysession.LiveApi.login;
 import static com.covia.api.studysession.LiveApi.rejects;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
@@ -295,13 +298,15 @@ class LiveParticipantRemovalIntegrationTest {
         assertThat(snapshot()).isEqualTo(before);
     }
 
-    /** 입장한 적이 없거나 잠깐 연결이 끊긴 사이에도 강퇴할 수 있고, 어느 경우에도 자리가 남지 않는다. */
+    /** 입장한 적이 없거나 잠깐 연결이 끊긴 사이에도 강퇴할 수 있고, 어느 경우에도 자리가 남지 않는다. 비운 예약은 작업에 남긴다. */
     @ParameterizedTest
     @ValueSource(strings = {"입장한 적 없음", "예약함", "접속함", "연결이 끊겨 맡아 둠", "예약이 만료됨", "화상에서 나감"})
     void memberCanBeRemovedWhateverTheirSeat(String state) throws Exception {
+        UUID freed = null;
         if (!state.equals("입장한 적 없음")) {
             var reservation = fixture.reserve(member, study, session);
             long joinedAtMs = LiveFixture.nextJoinedAtMs();
+            freed = reservation;
             switch (state) {
                 case "예약함" -> { }
                 case "접속함" -> confirm(reservation, joinedAtMs);
@@ -310,7 +315,10 @@ class LiveParticipantRemovalIntegrationTest {
                     assertThat(liveEntry.holdReservation(member, session, reservation, joinedAtMs)).isTrue();
                 }
                 case "예약이 만료됨" -> fixture.expireAfterSeconds(session, member, -60);
-                case "화상에서 나감" -> liveEntry.leave(member, study, session, reservation);
+                case "화상에서 나감" -> {
+                    liveEntry.leave(member, study, session, reservation);
+                    freed = null;
+                }
                 default -> throw new IllegalArgumentException(state);
             }
         }
@@ -320,7 +328,7 @@ class LiveParticipantRemovalIntegrationTest {
 
         assertThat(bannedIn(session)).containsExactly(member);
         assertThat(fixture.seatedIn(session)).isEmpty();
-        assertThat(fixture.tasksOf(session)).containsExactly(member);
+        assertThat(fixture.disconnectsOf(session)).containsExactly(new Disconnect(member, freed));
         fails(() -> fixture.reserve(member, study, session), SessionErrorCode.ENTRY_BANNED);
     }
 
@@ -346,7 +354,40 @@ class LiveParticipantRemovalIntegrationTest {
         assertThat(fixture.seatedIn(recorded)).isEmpty();
     }
 
-    /** 강퇴 전에 받은 토큰은 만료 전까지 LiveKit이 받아 준다. 참가 알림을 처리할 때 자리를 주지 않고 내보내야 한다. */
+    /**
+     * 강퇴할 때 대상이 방에 없으면 LiveKit의 참가자 목록에도 없다. 그래도 입장할 때 받았거나 접속 중에 갱신된 토큰으로 다시
+     * 접속할 수 있으므로, 강퇴 전에 이미 자리에서 빠진 예약까지 모두 내보내기를 요청한다.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"토큰만 받음", "접속했다가 끊김", "화상에서 나감", "만료된 자리를 다른 회원이 가져감"})
+    void reservationOfTheRemovedMemberIsRevokedEvenIfTheyAreNotConnected(String state) throws Exception {
+        var reservation = fixture.reserve(member, study, session);
+        switch (state) {
+            case "토큰만 받음" -> { }
+            case "접속했다가 끊김" -> {
+                long joinedAtMs = LiveFixture.nextJoinedAtMs();
+                confirm(reservation, joinedAtMs);
+                assertThat(liveEntry.holdReservation(member, session, reservation, joinedAtMs)).isTrue();
+            }
+            case "화상에서 나감" -> liveEntry.leave(member, study, session, reservation);
+            case "만료된 자리를 다른 회원이 가져감" -> {
+                fixture.expireAfterSeconds(session, member, -60);
+                fixture.reserve(operator, study, session);
+                assertThat(fixture.seatedIn(session)).containsExactly(operator);
+            }
+            default -> throw new IllegalArgumentException(state);
+        }
+        accepts(remove(leader, member));
+        when(rooms.listConnections(session)).thenReturn(List.of());
+
+        disconnects.processDue();
+
+        verify(rooms).remove(session, new LiveRoomClient.Connection(member, reservation));
+        verify(rooms).remove(eq(session), any());
+        assertThat(fixture.tasksOf(session)).isEmpty();
+    }
+
+    /** 강퇴 전에 발급한 예약의 참가 알림이 뒤늦게 와도 자리를 주지 않고 내보낸다. */
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void reservationReceivedBeforeTheRemovalIsNeverConfirmed(boolean connectedBefore) throws Exception {
@@ -395,7 +436,7 @@ class LiveParticipantRemovalIntegrationTest {
         assertThat(bans(session)).hasSize(1).isEqualTo(first);
     }
 
-    /** 스터디 나가기·강퇴와 같은 조건이다. 설정이 없으면 끊을 연결도 없으므로 처리되지 않을 작업을 쌓지 않는다. */
+    /** 스터디 나가기·강퇴와 같은 조건이다. LiveKit 설정이 없고 비운 자리도 없을 때만 작업을 남기지 않는다. */
     @ParameterizedTest
     @CsvSource(useHeadersInDisplayName = true, textBlock = """
             LiveKit 설정, 자리,  작업 수
@@ -454,7 +495,8 @@ class LiveParticipantRemovalIntegrationTest {
         fixture.reserve(member, study, session);
         fixture.clearTasks(session);
         var before = snapshot();
-        doThrow(new DataAccessResourceFailureException("작업 저장 실패")).when(tasks).enqueueMember(session, member);
+        doThrow(new DataAccessResourceFailureException("작업 저장 실패")).when(tasks)
+                .enqueueMember(eq(session), eq(member), any());
 
         rejects(remove(leader, member), CommonErrorCode.INTERNAL_ERROR);
 

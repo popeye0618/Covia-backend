@@ -14,6 +14,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.FieldSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
@@ -21,6 +22,8 @@ import org.springframework.dao.CannotAcquireLockException;
 
 import java.io.UncheckedIOException;
 import java.net.ConnectException;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -42,11 +45,17 @@ class LiveDisconnectServiceTest {
     private static final long OTHER_USER = 4112;
     private static final Connection CONNECTION = new Connection(USER, UUID.randomUUID());
     private static final Connection SECOND_CONNECTION = new Connection(USER, UUID.randomUUID());
+    private static final Connection THIRD_CONNECTION = new Connection(USER, UUID.randomUUID());
     private static final Connection OTHER_CONNECTION = new Connection(OTHER_USER, UUID.randomUUID());
-    private static final Task MEMBER_TASK = new Task(1, SESSION, USER);
-    private static final Task ROOM_TASK = new Task(2, SESSION, null);
-    private static final Task OTHER_MEMBER_TASK = new Task(3, OTHER_SESSION, OTHER_USER);
-    private static final Task OTHER_ROOM_TASK = new Task(4, OTHER_SESSION, null);
+    private static final Task MEMBER_TASK = new Task(1, SESSION, USER, null);
+    private static final Task ROOM_TASK = new Task(2, SESSION, null, null);
+    private static final Task OTHER_MEMBER_TASK = new Task(3, OTHER_SESSION, OTHER_USER, null);
+    private static final Task OTHER_ROOM_TASK = new Task(4, OTHER_SESSION, null, null);
+    /** CONNECTION의 예약이 자리에서 빠지면서 남긴 작업. */
+    private static final Task RESERVATION_TASK = new Task(5, SESSION, USER, CONNECTION.reservationId());
+    private static final List<List<Connection>> OLD_CONNECTIONS = List.of(
+            List.of(), List.of(SECOND_CONNECTION), List.of(CONNECTION), List.of(CONNECTION, SECOND_CONNECTION));
+    private static final List<Connection> REMOVED_CONNECTIONS = List.of(SECOND_CONNECTION, THIRD_CONNECTION, CONNECTION);
 
     private final StudySessionRepository sessions = mock(StudySessionRepository.class);
     private final SessionSeatRepository seats = mock(SessionSeatRepository.class);
@@ -85,23 +94,56 @@ class LiveDisconnectServiceTest {
         verify(tasks).complete(MEMBER_TASK.id());
     }
 
-    /** 앞의 제거가 실패하든 뒤의 제거가 실패하든 작업을 완료하면 연결이 남는다. */
+    /** 접속하지 않은 사람도 예약의 토큰으로 다시 접속할 수 있다. 내보내기를 요청해야 토큰이 무효가 된다. */
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void taskRemainsIfAnyOfTheConnectionsCannotBeRemoved(boolean first) {
-        due(MEMBER_TASK);
-        seated(null);
-        connected(CONNECTION, SECOND_CONNECTION);
-        doThrow(new IllegalStateException("요청 실패")).when(rooms).remove(SESSION, first ? CONNECTION : SECOND_CONNECTION);
+    @FieldSource("OLD_CONNECTIONS")
+    void reservationOfTheTaskIsRemovedOnceWhetherOrNotItIsConnected(List<Connection> old) {
+        var current = new Connection(USER, UUID.randomUUID());
+        var connections = new ArrayList<>(old);
+        connections.addAll(List.of(current, OTHER_CONNECTION));
+        due(RESERVATION_TASK);
+        seated(current.reservationId());
+        when(rooms.listConnections(SESSION)).thenReturn(connections);
 
         service.processDue();
 
-        verify(tasks, never()).complete(MEMBER_TASK.id());
-        verify(tasks).retryLater(MEMBER_TASK.id());
+        var expected = new HashSet<>(old);
+        expected.add(CONNECTION);
+        assertThat(removals()).containsExactlyInAnyOrderElementsOf(expected);
+        verify(tasks).complete(RESERVATION_TASK.id());
+    }
+
+    /** 생기지 않아야 하는 작업이지만, 내보내면 정상 회원이 끊기고 그 예약으로는 다시 접속할 수 없다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void reservationOfTheTaskIsKeptIfItIsTheCurrentSeats(boolean connected) {
+        due(RESERVATION_TASK);
+        seated(CONNECTION.reservationId());
+        connected(connected ? new Connection[]{CONNECTION} : new Connection[0]);
+
+        service.processDue();
+
+        assertThat(removals()).isEmpty();
+        verify(tasks).complete(RESERVATION_TASK.id());
+    }
+
+    /** 몇 번째 제거가 실패하든 작업을 완료하면 연결이나 토큰이 남는다. CONNECTION은 목록에 없고 작업에만 있다. */
+    @ParameterizedTest
+    @FieldSource("REMOVED_CONNECTIONS")
+    void taskRemainsIfAnyOfTheReservationsCannotBeRemoved(Connection failing) {
+        due(RESERVATION_TASK);
+        seated(null);
+        connected(SECOND_CONNECTION, THIRD_CONNECTION);
+        doThrow(new IllegalStateException("요청 실패")).when(rooms).remove(SESSION, failing);
+
+        service.processDue();
+
+        verify(tasks, never()).complete(RESERVATION_TASK.id());
+        verify(tasks).retryLater(RESERVATION_TASK.id());
     }
 
     @Test
-    void memberWhoIsNotConnectedNeedsNoRemoval() {
+    void memberWhoIsNotConnectedNeedsNoRemovalIfTheTaskHasNoReservation() {
         due(MEMBER_TASK);
         connected(OTHER_CONNECTION);
 

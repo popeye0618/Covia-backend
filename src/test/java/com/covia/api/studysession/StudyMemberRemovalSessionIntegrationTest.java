@@ -7,6 +7,7 @@ import com.covia.api.study.enums.StudyRole;
 import com.covia.api.study.error.StudyErrorCode;
 import com.covia.api.study.service.StudyInviteService;
 import com.covia.api.study.service.StudyService;
+import com.covia.api.studysession.LiveFixture.Disconnect;
 import com.covia.api.studysession.LiveFixture.Exit;
 import com.covia.api.studysession.dto.AnswerUpdateIn;
 import com.covia.api.studysession.dto.CommonTaskCheckIn;
@@ -40,11 +41,15 @@ import org.springframework.web.context.WebApplicationContext;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.covia.api.studysession.LiveApi.fails;
 import static com.covia.api.studysession.LiveApi.login;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
@@ -103,7 +108,7 @@ class StudyMemberRemovalSessionIntegrationTest {
         long otherStudy = fixture.createStudy();
         fixture.addToStudy(otherStudy, member);
         long otherSession = fixture.startSession(otherStudy);
-        fixture.reserve(member, study, session);
+        var reservation = fixture.reserve(member, study, session);
         fixture.reserve(leader, study, session);
         fixture.reserve(member, otherStudy, otherSession);
         fixture.clearTasks(session);
@@ -112,7 +117,7 @@ class StudyMemberRemovalSessionIntegrationTest {
         remove(leader).andExpect(status().isOk());
 
         assertThat(fixture.seatedIn(session)).containsExactly(leader);
-        assertThat(fixture.tasksOf(session)).containsExactly(member);
+        assertThat(fixture.disconnectsOf(session)).containsExactly(new Disconnect(member, reservation));
         assertThat(fixture.seatedIn(otherSession)).containsExactly(member);
         assertThat(fixture.tasksOf(otherSession)).isEmpty();
     }
@@ -123,7 +128,8 @@ class StudyMemberRemovalSessionIntegrationTest {
         fixture.reserve(member, study, session);
         fixture.clearTasks(session);
         var membership = membership();
-        doThrow(new DataAccessResourceFailureException("작업 저장 실패")).when(tasks).enqueueMember(session, member);
+        doThrow(new DataAccessResourceFailureException("작업 저장 실패")).when(tasks)
+                .enqueueMember(eq(session), eq(member), any());
 
         remove(leader).andExpect(status().isInternalServerError());
 
@@ -220,11 +226,15 @@ class StudyMemberRemovalSessionIntegrationTest {
 
     @Test
     void removalQueuedBehindLiveEntryFreesTheNewSeat() throws Exception {
-        overlap.run(() -> fixture.reserve(member, study, session), () -> remove(leader).andExpect(status().isOk()));
+        var reservation = new AtomicReference<UUID>();
+
+        overlap.run(() -> reservation.set(fixture.reserve(member, study, session)),
+                () -> remove(leader).andExpect(status().isOk()));
 
         assertThat(membership()).containsEntry("member_status", "REMOVED");
         assertThat(fixture.seatedIn(session)).isEmpty();
-        assertThat(fixture.tasksOf(session)).as("입장과 강퇴가 하나씩 남긴다").containsExactly(member, member);
+        assertThat(fixture.disconnectsOf(session)).as("입장과 강퇴가 하나씩 남긴다")
+                .containsExactly(new Disconnect(member, null), new Disconnect(member, reservation.get()));
     }
 
     @ParameterizedTest
