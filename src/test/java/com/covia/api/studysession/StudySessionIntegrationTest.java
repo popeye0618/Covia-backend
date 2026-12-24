@@ -61,6 +61,7 @@ import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.*;
 
+import static com.covia.api.studysession.LiveApi.fails;
 import static com.covia.api.study.enums.StudyAction.*;
 import static com.covia.api.studysession.enums.SessionStatus.*;
 import static org.assertj.core.api.Assertions.*;
@@ -113,10 +114,6 @@ class StudySessionIntegrationTest {
     private SessionDetailOut detail(long id) { return sessions.detail(member,study,id); }
     private void restrict(StudyAction action) {
         studies.updatePermissions(leader, study, new StudyPermissionsUpdateIn(Map.of(action, PermissionScope.LEADER_ONLY)));
-    }
-    private static void fails(Runnable operation, com.covia.api.global.error.ErrorCode code) {
-        assertThatThrownBy(operation::run).isInstanceOfSatisfying(BizException.class,
-                error -> assertThat(error.getErrorCode()).isEqualTo(code));
     }
     @AfterEach void clean() {
         var published = db.queryForList("""

@@ -1,13 +1,22 @@
 package com.covia.api.studysession;
 
+import com.covia.api.auth.dto.WithdrawalIn;
+import com.covia.api.auth.service.WithdrawalTemplate;
 import com.covia.api.study.dto.StudyCreateIn;
+import com.covia.api.study.dto.StudyInviteCodeIn;
+import com.covia.api.study.enums.StudyRole;
+import com.covia.api.study.service.StudyInviteService;
 import com.covia.api.study.service.StudyService;
 import com.covia.api.studysession.dto.SessionCreateIn;
+import com.covia.api.studysession.dto.SessionPlanUpdateIn;
 import com.covia.api.studysession.dto.SessionSeatDecision;
+import com.covia.api.studysession.enums.RecordingMode;
 import com.covia.api.studysession.service.SessionLiveEntryService;
 import com.covia.api.studysession.service.SessionService;
 import com.covia.api.user.api.UserRegistration;
 import org.springframework.beans.factory.BeanFactory;
+import org.springframework.core.env.Environment;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.ArrayList;
@@ -26,8 +35,16 @@ final class LiveFixture {
     private final SessionService sessions;
     private final SessionLiveEntryService liveEntry;
     private final UserRegistration registration;
+    private final StudyInviteService invites;
+    private final WithdrawalTemplate withdrawal;
+    private final StringRedisTemplate redis;
+    private final String inviteNamespace;
     private final List<Long> accounts = new ArrayList<>();
+    private final List<String> inviteCodes = new ArrayList<>();
     final long leader;
+
+    /** 회원이 스스로 스터디를 떠나는 방법. */
+    enum Exit { LEAVE, WITHDRAW }
 
     LiveFixture(BeanFactory beans) {
         db = beans.getBean(JdbcTemplate.class);
@@ -35,6 +52,10 @@ final class LiveFixture {
         sessions = beans.getBean(SessionService.class);
         liveEntry = beans.getBean(SessionLiveEntryService.class);
         registration = beans.getBean(UserRegistration.class);
+        invites = beans.getBean(StudyInviteService.class);
+        withdrawal = beans.getBean(WithdrawalTemplate.class);
+        redis = beans.getBean(StringRedisTemplate.class);
+        inviteNamespace = beans.getBean(Environment.class).getRequiredProperty("app.study-invite.namespace");
         leader = register();
     }
 
@@ -44,6 +65,9 @@ final class LiveFixture {
     }
 
     void clean() {
+        for (String code : inviteCodes) {
+            redis.delete(inviteNamespace + ":code:" + code);
+        }
         db.update("delete from studies where created_by_user_id=?", leader);
         for (long id : accounts) {
             db.update("delete from withdrawal_session_cleanup where user_id=?", id);
@@ -72,6 +96,29 @@ final class LiveFixture {
         return id;
     }
 
+    /** 스터디장이 지금 발급한 공유 코드. */
+    StudyInviteCodeIn issueCode(long study) {
+        String code = invites.createCode(leader, study).code();
+        inviteCodes.add(code);
+        return new StudyInviteCodeIn(code);
+    }
+
+    /** 운영자나 다음 스터디장으로 만든다. */
+    void promote(long user, long study, StudyRole role) {
+        if (role == StudyRole.LEADER) {
+            studies.transferLeadership(leader, study, user, 0);
+        } else {
+            studies.updateMemberRole(leader, study, user, role);
+        }
+    }
+
+    void exit(long user, long study, Exit exit) {
+        switch (exit) {
+            case LEAVE -> studies.leave(user, study);
+            case WITHDRAW -> withdrawal.execute(user, new WithdrawalIn(PASSWORD));
+        }
+    }
+
     long createSession(long study) {
         return sessions.create(leader, study, UUID.randomUUID(),
                 new SessionCreateIn("회차", "목표", null, null, null, null)).id();
@@ -79,6 +126,15 @@ final class LiveFixture {
 
     long startSession(long study) {
         long id = createSession(study);
+        sessions.start(leader, study, id);
+        return id;
+    }
+
+    /** 녹음에 동의해야 입장할 수 있는 회차. */
+    long startRecordedSession(long study) {
+        long id = createSession(study);
+        sessions.edit(leader, study, id, new SessionPlanUpdateIn(0L, "회차", "목표", null, null,
+                RecordingMode.AUDIO, List.of()));
         sessions.start(leader, study, id);
         return id;
     }
@@ -101,5 +157,21 @@ final class LiveFixture {
                 update session_entry_seats set expires_at=timestamp('1970-01-01') + interval ? microsecond
                 where session_id=? and user_id=?
                 """, epochMs * 1000, session, user);
+    }
+
+    List<Long> seatedIn(long session) {
+        return db.queryForList("""
+                select user_id from session_entry_seats where session_id=? and user_id is not null order by seat_no
+                """, Long.class, session);
+    }
+
+    /** 끊기 작업의 대상 회원. 방 삭제 작업은 null이다. */
+    List<Long> tasksOf(long session) {
+        return db.queryForList("select user_id from live_disconnect_tasks where session_id=? order by id", Long.class, session);
+    }
+
+    /** 준비하며 입장할 때 생긴 작업을 지워, 확인하려는 동작이 남긴 작업만 보이게 한다. */
+    void clearTasks(long session) {
+        db.update("delete from live_disconnect_tasks where session_id=?", session);
     }
 }

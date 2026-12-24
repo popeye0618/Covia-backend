@@ -1,10 +1,8 @@
 package com.covia.api.studysession;
 
 import com.covia.api.auth.dto.WithdrawalIn;
-import com.covia.api.auth.security.LoginUserDetails;
 import com.covia.api.auth.service.WithdrawalService;
 import com.covia.api.global.error.CommonErrorCode;
-import com.covia.api.global.error.ErrorCode;
 import com.covia.api.study.api.StudyLiveAccess;
 import com.covia.api.study.error.StudyErrorCode;
 import com.covia.api.study.service.StudyService;
@@ -15,7 +13,6 @@ import com.covia.api.studysession.service.LiveDisconnectService;
 import com.covia.api.studysession.service.LiveRoomClient;
 import com.covia.api.studysession.service.SessionLiveEntryService;
 import com.covia.api.studysession.service.SessionService;
-import com.covia.api.user.api.login.dto.LoginAccount;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -52,10 +49,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.covia.api.studysession.LiveApi.accepts;
+import static com.covia.api.studysession.LiveApi.login;
+import static com.covia.api.studysession.LiveApi.rejects;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -69,7 +68,6 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /** 예약 실행은 멈추고 작업을 직접 처리한다. 백그라운드 실행이 먼저 처리해 결과가 달라지지 않게 한다. */
@@ -93,6 +91,7 @@ class LiveDisconnectIntegrationTest {
     @MockitoBean LiveRoomClient rooms;
     private MockMvc mvc;
     private LiveFixture fixture;
+    private LockOverlap overlap;
     private long leader;
     private long member;
     private long study;
@@ -102,6 +101,7 @@ class LiveDisconnectIntegrationTest {
     void prepare() {
         mvc = MockMvcBuilders.webAppContextSetup(web).apply(springSecurity()).build();
         fixture = new LiveFixture(web);
+        overlap = new LockOverlap(web);
         leader = fixture.leader;
         study = fixture.createStudy();
         member = fixture.addMember(study);
@@ -122,8 +122,8 @@ class LiveDisconnectIntegrationTest {
         fixture.addToStudy(otherStudy, member);
         long otherSession = fixture.startSession(otherStudy);
         var otherSeat = connect(member, otherStudy, otherSession);
-        clearTasks(session);
-        clearTasks(otherSession);
+        fixture.clearTasks(session);
+        fixture.clearTasks(otherSession);
 
         studies.leave(member, study);
 
@@ -178,7 +178,7 @@ class LiveDisconnectIntegrationTest {
         long withoutSeat = fixture.register();
         fixture.addToStudy(study, withoutSeat);
         connect(member, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
 
         studies.leave(withoutSeat, study);
         studies.leave(member, study);
@@ -192,7 +192,7 @@ class LiveDisconnectIntegrationTest {
     void leavingTheLiveRoomFreesTheSeatWhetherOrNotTheConnectionWasConfirmed(boolean confirmed) throws Exception {
         var reservation = confirmed ? connect(member, study, session) : fixture.reserve(member, study, session);
         var leaderSeat = connect(leader, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
 
         accepts(leaveLive(member, study, session, reservation));
 
@@ -203,7 +203,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void leavingTheLiveRoomTwiceRequestsOneDisconnect() throws Exception {
         var reservation = connect(member, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
 
         accepts(leaveLive(member, study, session, reservation));
         accepts(leaveLive(member, study, session, reservation));
@@ -216,7 +216,7 @@ class LiveDisconnectIntegrationTest {
         var old = connect(member, study, session);
         var current = switchDevice(member, study, session, old);
         var leaderSeat = connect(leader, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
 
         accepts(leaveLive(member, study, session, old));
         accepts(leaveLive(member, study, session, leaderSeat));
@@ -228,7 +228,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void leavingAfterTheSessionEndedChangesNothing() throws Exception {
         var reservation = connect(member, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
         sessions.end(leader, study, session);
 
         accepts(leaveLive(member, study, session, reservation));
@@ -239,7 +239,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void leavingAfterTheStudyClosedIsRejectedAndKeepsTheRoomDeletion() throws Exception {
         var reservation = connect(member, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
         sessions.end(leader, study, session);
         studies.close(leader, study, 0);
 
@@ -257,7 +257,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void leavingAnInaccessibleStudyOrSessionIsNotFound() throws Exception {
         var reservation = connect(member, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
         long otherStudy = fixture.createStudy();
         long otherSession = fixture.startSession(otherStudy);
 
@@ -274,7 +274,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void leavingRequiresAMemberLoginAndACsrfToken() throws Exception {
         var reservation = connect(member, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
         var body = body(reservation);
 
         send(study, session, body, csrf()).andExpect(status().isUnauthorized());
@@ -290,7 +290,7 @@ class LiveDisconnectIntegrationTest {
     @ValueSource(booleans = {true, false})
     void confirmedSwitchDisconnectsOnlyTheOldDeviceAtOnce(boolean newDeviceConnected) {
         var old = connect(member, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
         assertThat(liveEntry.join(member, study, session, false, UUID.randomUUID(), null))
                 .isEqualTo(new SessionSeatDecision.SwitchRequired(old));
         assertThat(tasksOf(session)).as("전환을 확인하기 전").isEmpty();
@@ -321,7 +321,7 @@ class LiveDisconnectIntegrationTest {
             expectedSeats.put(leader, connect(leader, study, session));
             assertThat(seatsOf(session)).as("만료된 자리를 다른 회원이 가져갔다").isEqualTo(expectedSeats);
         }
-        clearTasks(session);
+        fixture.clearTasks(session);
 
         var current = connect(member, study, session);
         expectedSeats.put(member, current);
@@ -339,7 +339,7 @@ class LiveDisconnectIntegrationTest {
     void requestsThatReturnTheExistingReservationNeedNoDisconnect() {
         var device = UUID.randomUUID();
         var reserved = (SessionSeatDecision.Reserved) liveEntry.join(member, study, session, false, device, null);
-        clearTasks(session);
+        fixture.clearTasks(session);
 
         assertThat(liveEntry.join(member, study, session, false, device, null)).isEqualTo(reserved);
         assertThat(tasksOf(session)).as("접속하기 전").isEmpty();
@@ -367,7 +367,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void endingDeletesTheRoomOnceIfAnyoneEverEnteredEvenIfNobodyRemains() {
         var reservation = connect(member, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
         assertThat(liveEntry.releaseReservation(member, session, reservation, JOINED_AT_MS)).isTrue();
 
         sessions.end(leader, study, session);
@@ -386,7 +386,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void rolledBackChangesLeaveNoTasks() {
         var reservation = connect(member, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
         var changes = Map.<String, Runnable>of(
                 "입장", () -> fixture.reserve(leader, study, session),
                 "스터디 나가기", () -> studies.leave(member, study),
@@ -496,7 +496,7 @@ class LiveDisconnectIntegrationTest {
     @Test
     void liveKitIsCalledWithoutHoldingADatabaseConnection() {
         connect(member, study, session);
-        clearTasks(session);
+        fixture.clearTasks(session);
         tasks.enqueueMember(session, leader);
         tasks.enqueueRoom(session);
         var holding = new ArrayList<Boolean>();
@@ -579,12 +579,7 @@ class LiveDisconnectIntegrationTest {
                 var pending = worker.submit(() -> transactions.executeWithoutResult(inner ->
                         liveAccess.leave(member, List.of(study, laterStudy))));
                 // 나가기가 이 트랜잭션의 잠금을 기다리기 시작한 뒤, 아직 잠그면 안 되는 행을 확인한다.
-                await().pollInSameThread().pollInterval(Duration.ofMillis(20)).atMost(Duration.ofSeconds(10))
-                        .failFast("회차의 잠금을 기다리지 않고 끝났다", pending::isDone)
-                        .until(() -> db.queryForObject("""
-                                select count(*) from performance_schema.data_lock_waits
-                                where blocking_thread_id=ps_current_thread_id()
-                                """, Integer.class) > 0);
+                overlap.awaitWaiting(pending);
                 assertThatCode(() -> {
                     lockSession(second, " nowait");
                     for (long locked : List.of(first, second)) {
@@ -597,11 +592,6 @@ class LiveDisconnectIntegrationTest {
         }
         assertThat(seatsOf(first)).isEmpty();
         assertThat(seatsOf(second)).isEmpty();
-    }
-
-    /** 준비하며 입장할 때 생긴 작업을 지워, 확인하려는 동작이 남긴 작업만 보이게 한다. */
-    private void clearTasks(long sessionId) {
-        db.update("delete from live_disconnect_tasks where session_id=?", sessionId);
     }
 
     private static LiveRoomClient.Connection connection(long userId, UUID reservationId) {
@@ -665,10 +655,6 @@ class LiveDisconnectIntegrationTest {
         return "{\"reservationId\":\"%s\"}".formatted(reservationId);
     }
 
-    private static RequestPostProcessor login(long userId) {
-        return user(new LoginUserDetails(new LoginAccount(userId, "member@example.test", null, "USER", true)));
-    }
-
     private ResultActions leaveLive(long userId, long studyId, long sessionId, UUID reservationId) throws Exception {
         return send(studyId, sessionId, body(reservationId), login(userId), csrf());
     }
@@ -680,14 +666,5 @@ class LiveDisconnectIntegrationTest {
             request.with(processor);
         }
         return mvc.perform(request);
-    }
-
-    private static void accepts(ResultActions result) throws Exception {
-        result.andExpect(status().isOk()).andExpect(jsonPath("$.code").value("COM_SUC-001"))
-                .andExpect(jsonPath("$.data").doesNotExist());
-    }
-
-    private static void rejects(ResultActions result, ErrorCode code) throws Exception {
-        result.andExpect(status().is(code.getHttpStatus().value())).andExpect(jsonPath("$.code").value(code.getCode()));
     }
 }

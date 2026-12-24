@@ -1,10 +1,8 @@
 package com.covia.api.studysession;
 
 import com.covia.api.auth.dto.WithdrawalIn;
-import com.covia.api.auth.security.LoginUserDetails;
 import com.covia.api.auth.service.WithdrawalService;
 import com.covia.api.global.error.CommonErrorCode;
-import com.covia.api.global.error.ErrorCode;
 import com.covia.api.study.service.StudyService;
 import com.covia.api.studysession.dto.SessionJoinIn;
 import com.covia.api.studysession.dto.SessionJoinOut;
@@ -14,7 +12,6 @@ import com.covia.api.studysession.service.LiveDisconnectService;
 import com.covia.api.studysession.service.LiveJoinService;
 import com.covia.api.studysession.service.LiveRoomClient;
 import com.covia.api.studysession.service.SessionLiveEntryService;
-import com.covia.api.user.api.login.dto.LoginAccount;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -33,7 +30,6 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.WebApplicationContext;
 
-import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
@@ -44,10 +40,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.covia.api.studysession.LiveApi.login;
+import static com.covia.api.studysession.LiveApi.rejects;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -60,7 +57,6 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
-import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -93,6 +89,7 @@ class LiveWebhookApiIntegrationTest {
     @MockitoBean LiveRoomClient rooms;
     private MockMvc mvc;
     private LiveFixture fixture;
+    private LockOverlap overlap;
     private long member;
     private long study;
     private long session;
@@ -119,6 +116,7 @@ class LiveWebhookApiIntegrationTest {
     void prepare() {
         mvc = MockMvcBuilders.webAppContextSetup(web).apply(springSecurity()).build();
         fixture = new LiveFixture(web);
+        overlap = new LockOverlap(web);
         study = fixture.createStudy();
         member = fixture.addMember(study);
         session = fixture.startSession(study);
@@ -462,7 +460,7 @@ class LiveWebhookApiIntegrationTest {
 
     @Test
     void onlyPostingToTheWebhookIsOpenWithoutLoginAndCsrf() throws Exception {
-        var login = user(new LoginUserDetails(new LoginAccount(member, "member@example.test", null, "USER", true)));
+        var login = login(member);
 
         mvc.perform(get(WEBHOOK)).andExpect(status().isUnauthorized());
         for (var method : List.of(HttpMethod.PUT, HttpMethod.DELETE)) {
@@ -484,12 +482,7 @@ class LiveWebhookApiIntegrationTest {
                 var pending = worker.submit(() -> liveEntry.holdReservation(
                         member, session, connection.reservationId(), connection.joinedAtMs()));
                 // 보류 요청이 이 트랜잭션의 잠금을 기다리기 시작한 뒤, 자리를 먼저 잠그지 않았는지 확인한다.
-                await().pollInSameThread().pollInterval(Duration.ofMillis(20)).atMost(Duration.ofSeconds(10))
-                        .failFast("회차의 잠금을 기다리지 않고 끝났다", pending::isDone)
-                        .until(() -> db.queryForObject("""
-                                select count(*) from performance_schema.data_lock_waits
-                                where blocking_thread_id=ps_current_thread_id()
-                                """, Integer.class) > 0);
+                overlap.awaitWaiting(pending);
                 assertThatCode(() -> db.queryForList(
                         "select seat_no from session_entry_seats where session_id=? for update nowait", session))
                         .doesNotThrowAnyException();
@@ -590,10 +583,5 @@ class LiveWebhookApiIntegrationTest {
             request.header("Authorization", authorization);
         }
         return mvc.perform(request);
-    }
-
-    private static ResultActions rejects(ResultActions result, ErrorCode code) throws Exception {
-        return result.andExpect(status().is(code.getHttpStatus().value()))
-                .andExpect(jsonPath("$.code").value(code.getCode()));
     }
 }
